@@ -36,7 +36,7 @@ The app is the flat set of modules in `src/`, which the packages install side by
 - `service.py` is the battery service, the only part that opens receivers and cables. It serves their readings and the saved history on the system bus, and it runs its own UPower watcher so the history covers the mice UPower reads too.
 - `receivers.py` finds, opens, and reads the receivers and cables in the service, with a worker thread for each HID++ node.
 - `serviceState.py` is the state the service sends and the tray reads.
-- `serviceClient.py` follows the service from the tray, sends it read requests, and asks it for the history and chart levels the window shows.
+- `serviceClient.py` follows the service from the tray, sends it read requests, asks it for the history and chart levels the window shows, and asks it to save a copy of the history for a bug report.
 - `clearAccess.py` closes the access 1.0.x gave plugged in receivers and cables, when the package is installed.
 - `exceptionHooks.py` prints an exception in a slot or a thread instead of ending the app or the service.
 - `trayHost.py` waits for a system tray and sends a notice when none shows up.
@@ -57,6 +57,7 @@ The app is the flat set of modules in `src/`, which the packages install side by
 - `icon.py` draws the tray icon and the mouse picture in the battery window, and picks the battery window's icon in the task manager.
 - `autostart.py` turns Open at Login on and off.
 - `check.py` is the terminal check.
+- `exportHistory.py` is the terminal's `export`, which has the service write a copy of the history to the Downloads folder.
 - `version.py` holds the version.
 
 `diagnostics/mouseReport.sh` is for testers to run, and it isn't packaged. It walks them through using the mouse wirelessly, an optional sleep check, and plugging in the cable, noticing each change on its own, and saves what the kernel, udev, UPower, and the app see at each step to one file in their home folder. During the sleep check it logs the kernel battery, its uevents, and UPower. `PS_ROOT`, `USB_ROOT`, and `UDEV_DATA` point it at fake folders for testing.

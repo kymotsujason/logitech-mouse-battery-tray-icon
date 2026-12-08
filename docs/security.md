@@ -8,9 +8,9 @@ The rule hands the HID++ interface of any Logitech USB device that the kernel le
 
 ## What any local account can do
 
-Any local user may read the battery readings and each mouse's saved history, which include each mouse's name, its unit id, and when it last woke and was read, and the history shows when each mouse was in use. Any local user may also ask for a new read.
+Any local user may read the battery readings and each mouse's saved history, which include each mouse's name, its unit id, and when it last woke and was read, and the history shows when each mouse was in use. Any local user may also ask for a new read, and may ask the service to write a full copy of the saved history, covering every mouse, into a file that user opened.
 
-The service reads the mice at most once a second, with either a full read or a silent read (a read of only the mice that don't report on their own). Each account gets five reads at once and then one every 30 seconds, after which a read is turned down with an error. Reading a mouse's saved history has its own budget of the same size, and reading the levels for the chart gets ten at once and then one every 5 seconds.
+The service reads the mice at most once a second, with either a full read or a silent read (a read of only the mice that don't report on their own). Each account gets five reads at once and then one every 30 seconds, after which a read is turned down with an error. Reading a mouse's saved history has its own budget of the same size, and reading the levels for the chart gets ten at once and then one every 5 seconds. A copy of the whole history gets two at once and then one a minute, one copy is written at a time, and the service writes it only into a regular file opened for writing, from a thread of its own, so a slow disk or a pipe can't hold it up.
 
 These budgets are kept per account, with no limit across accounts, so someone with many local accounts could keep the service busy. That slows it down but doesn't change the saved history.
 

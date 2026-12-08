@@ -56,7 +56,7 @@ Click the tray icon, or pick "Battery Health" from its menu, to open the battery
 
 ![The battery window with the hours per charge chart](docs/window-hours.png)
 
-The health box compares how the battery drains and charges now with how it did when tracking began, and warns when a charge lasts 15% less or charging takes 15% longer. That takes about 42 charges, so until then it says it's still learning. Once it has measured enough, it also says how many hours a full charge gives and how long charging from 20% to 80% takes. Some mice report too little for these figures, and the box says so when that happens.
+The health box leads with what it has already measured, such as how many hours a full charge gives and how long charging from 20% to 80% takes, which usually shows up after a charge or two. It also compares how the battery drains and charges now with how it did when tracking began. A first look comes after about 12 charges and warns only when a charge lasts 25% less or charging takes 25% longer. The full check takes over after about 42 charges and warns at 15%. Some mice report too little for these figures, and the box says so when that happens.
 
 "Check whether mice are asleep" reads the mice the battery service reads itself every 30 seconds, every minute, or every 5 minutes, so the icon turns gray soon after one sleeps. A mouse read through UPower updates on its own and shows as asleep when its link drops. The check is off unless you turn it on.
 
@@ -85,6 +85,8 @@ curl -fsSLO https://raw.githubusercontent.com/kymotsujason/logitech-mouse-batter
 ```bash
 bash mouseReport.sh
 ```
+
+If the battery window shows something that looks wrong, pick "Save History for a Bug Report" from the tray icon's menu, or run `logitech-mouse-battery export`. Either one saves a copy of the battery history to your Downloads folder to attach to an issue. The copy shows when each mouse was used and charged, so send it only to someone you trust.
 
 ## Privacy and permissions
 

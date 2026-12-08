@@ -2,6 +2,17 @@
 
 This file lists the changes in each release of Mouse Battery, newest first.
 
+## Unreleased
+
+### Added
+
+- "Save History for a Bug Report" in the tray icon's menu, and `logitech-mouse-battery export` in a terminal, save a copy of the battery history to your Downloads folder to send along with a bug report.
+- The battery health box gives a first look at battery wear after about 12 charges instead of waiting for 42. It warns only at a larger change (25% instead of 15%) and says the figures are early, and the full check takes over once it's ready.
+
+### Changed
+
+- The battery health box shows the figures it already has, such as how long a full charge lasts, ahead of how many charges the wear check still needs.
+
 ## 1.2.4, 2026-10-17
 
 ### Fixed
