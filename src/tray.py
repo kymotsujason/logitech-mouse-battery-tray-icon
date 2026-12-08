@@ -159,6 +159,8 @@ class MouseBatteryApp(QObject):
         self.menu.aboutToShow.connect(self.onMenuShown)
         self.separator = self.menu.addSeparator()
         self.menu.addAction("Battery Health").triggered.connect(lambda: self.showHistory())
+        self.exportAction = self.menu.addAction("Save History for a Bug Report")
+        self.exportAction.triggered.connect(lambda: self.exportHistory())
         self.loginAction = self.menu.addAction("Open at Login")
         self.loginAction.setCheckable(True)
         self.loginAction.setChecked(autostart.isEnabled(self.configHome))
@@ -241,6 +243,18 @@ class MouseBatteryApp(QObject):
             self.historyWindow.sleepCheckChanged.connect(self.onSleepCheckChanged)
             self.historyWindow.levelRangeChanged.connect(self.onLevelRangeChanged)
         self.historyWindow.open()
+
+    def exportHistory(self):
+        # the entry stays off until the copy is saved, so a double click doesn't start a second one
+        self.exportAction.setEnabled(False)
+        self.serviceWatcher.exportHistory(self.onHistoryExported)
+
+    def onHistoryExported(self, path, error):
+        self.exportAction.setEnabled(True)
+        if (error is not None):
+            self.notifier.send(APP_NAME, "Couldn't save the battery history. " + error)
+            return
+        self.notifier.send(APP_NAME, "Saved the battery history to " + path + ". It shows when each mouse was used and charged, so send it only to someone you trust.")
 
     def onSleepCheckChanged(self, seconds):
         if (not settings.saveSleepCheck(self.configHome, seconds)):

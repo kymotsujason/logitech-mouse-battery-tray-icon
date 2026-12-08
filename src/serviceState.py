@@ -20,6 +20,10 @@ READ_ALL_REFILL_SECONDS = 30
 LEVELS_BURST = 10
 LEVELS_REFILL_SECONDS = 5
 INVALID_ARGS = "org.freedesktop.DBus.Error.InvalidArgs"
+# an export copies the whole history, so an account gets two at once and then one a minute
+EXPORT_BURST = 2
+EXPORT_REFILL_SECONDS = 60
+EXPORT_FAILED = "io.github.kymotsujason.LogitechMouseBattery1.Error.ExportFailed"
 # the longest key is a UPower object path, near 60 characters, and a reply echoes the key, so anything far past that is refused
 MAX_KEY_LENGTH = 256
 STATE_VERSION = 1

@@ -759,5 +759,116 @@ class DecodeTests(testHistory.RecorderCase):
         self.assertIsNone(serviceClient.levelsFrom(self.replyOf(levels), testHistory.KEY, "week"))
 
 
+
+class ExportTests(unittest.TestCase):
+    # the export hands the service a file, so these run the real service on a private bus
+    def setUp(self):
+        requireTools(self)
+        import receivers
+        import service
+        self.privateBus = PrivateBus()
+        self.folder = tempfile.mkdtemp()
+        self.downloads = os.path.join(self.folder, "Downloads")
+        os.makedirs(self.downloads)
+        self.names = ["exportService" + str(id(self)), "exportClient" + str(id(self))]
+        self.serviceBus = QDBusConnection.connectToBus(self.privateBus.address, self.names[0])
+        self.clientBus = QDBusConnection.connectToBus(self.privateBus.address, self.names[1])
+        self.recorder = history.Recorder(self.folder)
+        self.recorder.addReading("02bc524c", hidpp.BatteryReading(53, 0), history.ORIGIN_READ, name="PRO X3 SUPERSTRIKE")
+        self.receiverList = receivers.ReceiverList(self.recorder)
+        self.served = service.serve(self.serviceBus, self.receiverList)
+        self.watcher = serviceClient.ServiceWatcher(self.clientBus)
+        self.answers = []
+
+    def tearDown(self):
+        self.recorder.stop()
+        for name in self.names:
+            QDBusConnection.disconnectFromBus(name)
+        self.privateBus.close()
+        shutil.rmtree(self.folder)
+
+    def export(self, now=1790000000):
+        self.watcher.exportHistory(lambda path, error: self.answers.append((path, error)), self.downloads, now)
+        deadline = time.monotonic() + 5
+        while (not self.answers and time.monotonic() < deadline):
+            QTest.qWait(10)
+        return self.answers.pop(0) if self.answers else None
+
+    def testTheCopyLandsInTheFolderUnderItsDatedName(self):
+        self.recorder.stop()
+        self.recorder.store.lastAttempt = None
+        path, error = self.export()
+        self.assertIsNone(error)
+        self.assertEqual(os.path.dirname(path), self.downloads)
+        self.assertEqual(os.path.basename(path), time.strftime("mouse-battery-history-%Y-%m-%d-%H%M%S.sqlite3", time.localtime(1790000000)))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        import sqlite3
+        copy = sqlite3.connect(path)
+        try:
+            self.assertEqual(copy.execute("select key from mice").fetchall(), [("02bc524c",)])
+        finally:
+            copy.close()
+
+    def testASecondCopyInTheSameSecondGetsItsOwnName(self):
+        first, error = self.export()
+        second, error = self.export()
+        self.assertEqual((os.path.basename(second), error), (os.path.basename(first)[:-len(".sqlite3")] + "-2.sqlite3", None))
+        self.assertTrue(os.path.exists(first))
+
+    def testARefusedExportLeavesNoFileBehind(self):
+        self.receiverList.recorder = history.Recorder(None)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(self.export(), (None, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE]))
+        self.assertEqual(os.listdir(self.downloads), [])
+
+    def testAFolderItCantWriteInSaysSo(self):
+        self.watcher.exportHistory(lambda path, error: self.answers.append((path, error)), os.path.join(self.folder, "missing"), 1790000000)
+        self.assertEqual(self.answers, [])
+        QTest.qWait(50)
+        self.assertEqual(len(self.answers), 1)
+        self.assertIsNone(self.answers[0][0])
+        self.assertTrue(self.answers[0][1].startswith("Couldn't make the file to save the history in. No such file or directory"))
+
+    def testAnUnknownErrorNamesItself(self):
+        self.assertEqual(serviceClient.exportErrorText("org.example.Odd"), "Couldn't reach the battery service (org.example.Odd).")
+        self.assertIn("update", serviceClient.exportErrorText(serviceState.UNKNOWN_METHOD))
+        self.assertIn("update", serviceClient.exportErrorText(serviceState.ACCESS_DENIED))
+
+    def blockingCall(self):
+        # the service runs in this thread, so the terminal's blocking call has to keep the event loop going for it to answer
+        from PyQt6.QtDBus import QDBus
+        import dbusCalls
+        return mock.patch.object(dbusCalls, "call", lambda bus, message, timeoutMs: bus.call(message, QDBus.CallMode.BlockWithGui, timeoutMs))
+
+    def testTheTerminalExportPrintsThePath(self):
+        import exportHistory
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output), self.blockingCall():
+            code = exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000)
+        saved = os.path.join(self.downloads, time.strftime("mouse-battery-history-%Y-%m-%d-%H%M%S.sqlite3", time.localtime(1790000000)))
+        self.assertEqual((code, output.getvalue().splitlines()[0]), (0, "Saved the history to " + saved))
+        self.assertGreater(os.path.getsize(saved), 0)
+
+    def testTheTerminalExportRemovesTheFileWhenRefused(self):
+        import exportHistory
+        self.receiverList.recorder = history.Recorder(None)
+        errors = io.StringIO()
+        with mock.patch.object(sys, "stderr", errors), self.blockingCall():
+            code = exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000)
+        self.assertEqual((code, errors.getvalue()), (1, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE] + "\n"))
+        self.assertEqual(os.listdir(self.downloads), [])
+
+    def testTheDownloadsFolderFallsBackToHome(self):
+        with mock.patch.object(serviceClient.QStandardPaths, "writableLocation", return_value=""):
+            self.assertEqual(serviceClient.downloadsFolder(), os.path.expanduser("~"))
+        blocked = os.path.join(self.folder, "file")
+        open(blocked, "w").close()
+        with mock.patch.object(serviceClient.QStandardPaths, "writableLocation", return_value=os.path.join(blocked, "Downloads")):
+            self.assertEqual(serviceClient.downloadsFolder(), os.path.expanduser("~"))
+        made = os.path.join(self.folder, "made", "Downloads")
+        with mock.patch.object(serviceClient.QStandardPaths, "writableLocation", return_value=made):
+            self.assertEqual(serviceClient.downloadsFolder(), made)
+        self.assertTrue(os.path.isdir(made))
+
 if (__name__ == "__main__"):
     unittest.main()

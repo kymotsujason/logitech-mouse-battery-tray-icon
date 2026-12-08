@@ -17,7 +17,7 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.appDir = os.path.join(temp.name, "app")
         os.makedirs(self.appDir)
-        for name in ("check", "tray"):
+        for name in ("check", "exportHistory", "tray"):
             self.writeScript(name, "import sys\nprint('" + name + "', sys.flags.dont_write_bytecode, sys.flags.no_user_site, sys.argv[1:])\n")
         shutil.copy(os.path.join(REPO, "src", "version.py"), self.appDir)
         with open(LAUNCHER) as f:
@@ -39,6 +39,13 @@ class LauncherTests(unittest.TestCase):
     def testCheckRunsTheTerminalCheckWithoutBytecode(self):
         self.assertEqual(self.launch("check"), (0, "check 1 1 []\n"))
 
+    def testExportRunsTheHistoryExportWithoutBytecode(self):
+        self.assertEqual(self.launch("export"), (0, "exportHistory 1 1 []\n"))
+
+    def testTheExportKeepsItsExitStatus(self):
+        self.writeScript("exportHistory", "import sys\nsys.exit(1)\n")
+        self.assertEqual(self.launch("export"), (1, ""))
+
     def testNoArgumentRunsTheTray(self):
         self.assertEqual(self.launch(), (0, "tray 1 1 []\n"))
 
@@ -51,7 +58,7 @@ class LauncherTests(unittest.TestCase):
 
     def testAnythingElsePrintsTheUsageAndExitsTwo(self):
         result = subprocess.run(["sh", self.launcher, "--help"], capture_output=True, text=True)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", "Usage: logitech-mouse-battery [check | --version]\n"))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", "Usage: logitech-mouse-battery [check | export | --version]\n"))
 
     def testTheLauncherIsExecutable(self):
         self.assertTrue(os.access(LAUNCHER, os.X_OK))

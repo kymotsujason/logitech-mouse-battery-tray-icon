@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
 import signal
 import socket
+import stat
 import sys
+import threading
 import time
 from collections import OrderedDict
 
 from PyQt6.QtCore import QCoreApplication, QObject, QSocketNotifier, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
-from PyQt6.QtDBus import QDBusAbstractAdaptor, QDBusConnection, QDBusMessage
+from PyQt6.QtDBus import QDBusAbstractAdaptor, QDBusConnection, QDBusMessage, QDBusUnixFileDescriptor
 
 import history
 import serviceState
@@ -26,6 +29,43 @@ READ_ALL_LIMITED = serviceState.READ_ALL_LIMITED
 CALLER_UNKNOWN = serviceState.CALLER_UNKNOWN
 
 
+def writableFile(handle):
+    # only a regular file open for writing is taken, since a pipe or a socket could take the copy as slowly as its reader likes
+    try:
+        if (not stat.S_ISREG(os.fstat(handle).st_mode)):
+            return False
+        return (fcntl.fcntl(handle, fcntl.F_GETFL) & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)
+    except OSError:
+        return False
+
+
+def writeAll(handle, data):
+    view = memoryview(data)
+    while (view):
+        view = view[os.write(handle, view):]
+
+
+class ExportWriter(QObject):
+    # the adaptor relays its own signals onto the bus, so the writer's end comes back through an object of its own
+    finished = pyqtSignal(object, bool)
+
+    def start(self, handle, data, message):
+        # the file can sit on a slow or hung filesystem, so the copy is written away from the event loop, and a daemon thread never holds up a stop
+        thread = threading.Thread(target=self.write, args=(handle, data, message), daemon=True)
+        thread.start()
+
+    def write(self, handle, data, message):
+        try:
+            writeAll(handle, data)
+            written = True
+        except OSError as error:
+            printLine("Couldn't write an exported history: " + str(error))
+            written = False
+        finally:
+            os.close(handle)
+        self.finished.emit(message, written)
+
+
 @pyqtClassInfo("D-Bus Interface", serviceState.INTERFACE)
 class BatteryService(QDBusAbstractAdaptor):
     StateChanged = pyqtSignal(str)
@@ -39,6 +79,10 @@ class BatteryService(QDBusAbstractAdaptor):
         # GetHistory has a budget of its own, so an open window never costs anyone a read
         self.historyBudgets = OrderedDict()
         self.levelBudgets = OrderedDict()
+        self.exportBudgets = OrderedDict()
+        self.exporting = False
+        self.exportWriter = ExportWriter()
+        self.exportWriter.finished.connect(self.onExported)
         self.setAutoRelaySignals(True)
         self.broadcastTimer = QTimer(self)
         self.broadcastTimer.setSingleShot(True)
@@ -133,6 +177,46 @@ class BatteryService(QDBusAbstractAdaptor):
             self.refuse(message, serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
             return ""
         return json.dumps(levels, sort_keys=True)
+
+    @pyqtSlot(QDBusUnixFileDescriptor, QDBusMessage)
+    def ExportHistory(self, handle, message):
+        caller = self.callerOf(message)
+        if (caller is None):
+            self.refuse(message, CALLER_UNKNOWN, "Couldn't tell which account asked for the export.")
+            return
+        if (not handle.isValid() or not writableFile(handle.fileDescriptor())):
+            self.refuse(message, serviceState.INVALID_ARGS, "The export goes to a regular file open for writing.")
+            return
+        if (self.exporting):
+            self.refuse(message, READ_ALL_LIMITED, "Another export is still being written.")
+            return
+        if (not self.takeFrom(self.exportBudgets, caller, serviceState.EXPORT_BURST, serviceState.EXPORT_REFILL_SECONDS)):
+            self.refuse(message, READ_ALL_LIMITED, "Each account gets " + str(serviceState.EXPORT_BURST) + " exports at once and then one every " + str(serviceState.EXPORT_REFILL_SECONDS) + " seconds.")
+            return
+        try:
+            data = self.receiverList.recorder.export()
+        except history.HistoryUnavailable:
+            self.refuse(message, serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
+            return
+        except Exception:
+            printTraceback("Error exporting the history:")
+            self.refuse(message, serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
+            return
+        # the handle closes its own copy once the slot returns, so the writer gets one of its own
+        try:
+            copy = os.dup(handle.fileDescriptor())
+        except OSError as error:
+            printLine("Couldn't take the export's file: " + str(error))
+            self.refuse(message, serviceState.EXPORT_FAILED, "Couldn't write the history to the file.")
+            return
+        message.setDelayedReply(True)
+        self.exporting = True
+        # Qt frees the message once the slot returns, so the writer carries both answers instead of the message
+        self.exportWriter.start(copy, data, (message.createReply(), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file.")))
+
+    def onExported(self, replies, written):
+        self.exporting = False
+        self.bus.send(replies[0] if written else replies[1])
 
     def refuse(self, message, name, text):
         # an empty reply would look like a read that ran, so a caller couldn't tell its readings may be old

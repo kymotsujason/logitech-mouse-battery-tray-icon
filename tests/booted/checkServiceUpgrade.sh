@@ -221,6 +221,9 @@ rows=$(waitForRows 2)
 check "the service saved the fake mouse's readings" "$( [ "$rows" -ge 2 ] 2>/dev/null && echo saved || echo "$rows rows")" "saved"
 check "GetHistory answers for the fake mouse" "$(busctl --system --timeout=5 call "$service" "$objectPath" "$interface" GetHistory s 02bc524c 2>&1 | grep -c '\\"key\\": \\"02bc524c\\"')" "1"
 check "GetLevels answers a range for the fake mouse" "$(busctl --system --timeout=5 call "$service" "$objectPath" "$interface" GetLevels ss 02bc524c year 2>&1 | grep -c '\\"range\\": \\"year\\"')" "1"
+# the export goes through the bus policy and the sandbox to a file this account opened, which only the packaged service shows
+exported=$(logitech-mouse-battery export 2>&1 | sed -n 's/^Saved the history to //p')
+check "export saves a copy holding the fake mouse" "$(python3 -I -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("select count(*) from mice where key = ?", ("02bc524c",)).fetchone()[0])' "$exported" 2>&1)" "1"
 oldest=$(oldestReading)
 [ -n "$oldest" ] || stop "the history has no first reading to compare against"
 # stopped for a second before it starts, so nothing the old process writes can share a second with the new start

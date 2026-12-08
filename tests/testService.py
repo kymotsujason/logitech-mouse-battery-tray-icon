@@ -15,7 +15,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, pyqtSlot
-from PyQt6.QtDBus import QDBusConnection, QDBusError, QDBusMessage
+from PyQt6.QtDBus import QDBusConnection, QDBusError, QDBusMessage, QDBusUnixFileDescriptor
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -611,6 +611,72 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertEqual(answers[-1], serviceState.READ_ALL_LIMITED)
         self.assertTrue(all(isinstance(answer, dict) for answer in answers[:-1]))
         self.assertIsInstance(self.history("ffffffff"), dict)
+
+    def export(self, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC):
+        path = os.path.join(self.folder, "export.sqlite3")
+        handle = os.open(path, flags, 0o600)
+        try:
+            answer = self.caller.call("ExportHistory", arguments=[QDBusUnixFileDescriptor(handle)])
+        finally:
+            os.close(handle)
+        return answer, path
+
+    def testExportHistoryWritesACopyThatOpens(self):
+        self.startWithMouse()
+        # nothing reads after this, so the live file holds still while the copy is compared with it
+        self.receiverList.stop()
+        self.recorder.stop()
+        self.recorder.store.lastAttempt = None
+        self.assertTrue(self.recorder.available())
+        # the stop checkpointed the file, so this change is the one that sits in the write log alone
+        self.recorder.store.db.execute("update mice set name = 'renamed'")
+        alone = os.path.join(self.folder, "alone.sqlite3")
+        shutil.copyfile(os.path.join(self.folder, history.FILE_NAME), alone)
+        self.assertEqual(sqlite3.connect(alone).execute("select name from mice").fetchall(), [("PRO X3 SUPERSTRIKE",)])
+        answer, path = self.export()
+        self.assertEqual(answer, [])
+        copy = sqlite3.connect(path)
+        try:
+            self.assertEqual(copy.execute("pragma integrity_check").fetchone(), ("ok",))
+            self.assertEqual(copy.execute("select key, name from mice").fetchall(), [("02bc524c", "renamed")])
+            live = self.recorder.store.db.execute("select count(*) from readings").fetchone()[0]
+            self.assertGreater(live, 0)
+            self.assertEqual(copy.execute("select count(*) from readings").fetchone()[0], live)
+        finally:
+            copy.close()
+
+    def testExportRefusesAFileOpenOnlyForReading(self):
+        open(os.path.join(self.folder, "export.sqlite3"), "w").close()
+        self.assertEqual(self.export(os.O_RDONLY)[0], serviceState.INVALID_ARGS)
+
+    def testExportRefusesAPipe(self):
+        reader, writer = os.pipe()
+        try:
+            answer = self.caller.call("ExportHistory", arguments=[QDBusUnixFileDescriptor(writer)])
+        finally:
+            os.close(reader)
+            os.close(writer)
+        self.assertEqual(answer, serviceState.INVALID_ARGS)
+
+    def testExportHasABudgetOfItsOwn(self):
+        answers = [self.export()[0] for i in range(serviceState.EXPORT_BURST + 1)]
+        self.assertEqual(answers, [[]] * serviceState.EXPORT_BURST + [serviceState.READ_ALL_LIMITED])
+        self.assertIsInstance(self.history("ffffffff"), dict)
+
+    def testWithoutAFolderExportAnswersHistoryUnavailable(self):
+        self.receiverList.recorder = history.Recorder(None)
+        self.assertEqual(self.export()[0], serviceState.HISTORY_UNAVAILABLE)
+
+    def testAWriteThatFailsAnswersExportFailedAndFreesTheNextExport(self):
+        errors = io.StringIO()
+        with mock.patch.object(service, "writeAll", side_effect=OSError(errno.ENOSPC, "No space left on device")), mock.patch.object(sys, "stderr", errors):
+            self.assertEqual(self.export()[0], serviceState.EXPORT_FAILED)
+        self.assertIn("No space left on device", errors.getvalue())
+        self.assertEqual(self.export()[0], [])
+
+    def testAnExportWhileAnotherIsWritingIsRefused(self):
+        self.served[1].exporting = True
+        self.assertEqual(self.export()[0], serviceState.READ_ALL_LIMITED)
 
     def testReadSilentReadsOnlyMiceThatDontReportOnTheirOwn(self):
         device = self.startWithMouse()

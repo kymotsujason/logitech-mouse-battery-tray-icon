@@ -941,6 +941,22 @@ class Recorder(QObject):
         self.store.works(FAILED_READ, "The history can be read again")
         return levels
 
+    def export(self):
+        # serialize reads through the write log, so the copy holds every commit, which copying the file alone would miss
+        self.followClock()
+        if (not self.available()):
+            raise HistoryUnavailable()
+        try:
+            data = self.store.db.serialize()
+        except sqlite3.Error as error:
+            if (isCorruption(error)):
+                self.markCorrupt(error)
+            else:
+                self.store.say("Couldn't read the history: " + describe(error), FAILED_READ)
+            raise HistoryUnavailable() from error
+        self.store.works(FAILED_READ, "The history can be read again")
+        return data
+
     def claim(self, entry, source):
         # one mouse never gets two histories, so UPower's rows for a mouse read over HID++ are left out
         if (source == SOURCE_HIDPP):

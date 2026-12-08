@@ -1,7 +1,9 @@
 import json
+import os
+import time
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtDBus import QDBusConnection, QDBusError, QDBusMessage, QDBusServiceWatcher
+from PyQt6.QtCore import QObject, QStandardPaths, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtDBus import QDBusConnection, QDBusError, QDBusMessage, QDBusServiceWatcher, QDBusUnixFileDescriptor
 
 import dbusCalls
 import history
@@ -17,6 +19,18 @@ ABSENT_ERRORS = ("org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.D
 # a big history takes the service a moment to put together, while a window waiting longer than this is better told it failed
 HISTORY_TIMEOUT_MS = 10 * 1000
 READ_ALL = "ReadAll"
+# the export can start the service and copies the whole history, which on a slow disk takes a while
+EXPORT_TIMEOUT_MS = 60 * 1000
+EXPORT_NAME = "mouse-battery-history-%Y-%m-%d-%H%M%S"
+EXPORT_ATTEMPTS = 100
+EXPORT_ERRORS = {
+    serviceState.HISTORY_UNAVAILABLE: "The battery service has no history to save right now.",
+    serviceState.READ_ALL_LIMITED: "A copy was saved a moment ago. Wait a minute before saving another.",
+    serviceState.EXPORT_FAILED: "The battery service couldn't write the file. Check that the disk has room.",
+    # a service or a bus policy from before the export answers with these until the update's restart
+    serviceState.UNKNOWN_METHOD: "The battery service doesn't save its history yet. Try again once the update finishes, or after a restart.",
+    serviceState.ACCESS_DENIED: "The battery service doesn't save its history yet. Try again once the update finishes, or after a restart.",
+}
 READ_SILENT = "ReadSilent"
 UNDECODABLE = "undecodable"
 
@@ -47,6 +61,49 @@ def levelsFrom(reply, key, rangeName):
     if (any(not isinstance(slot, list) or len(slot) != length for slot in levels["slots"])):
         return None
     return levels
+
+
+def downloadsFolder():
+    # the desktop's Downloads folder, or the home folder when it names none or the folder can't be made
+    home = os.path.expanduser("~")
+    folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+    if (not folder):
+        return home
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return home
+    return folder
+
+
+def openExport(folder, now):
+    # a new file each time, so a second copy in the same second never writes over the first
+    base = time.strftime(EXPORT_NAME, time.localtime(now))
+    for attempt in range(EXPORT_ATTEMPTS):
+        path = os.path.join(folder, base + ("" if attempt == 0 else "-" + str(attempt + 1)) + ".sqlite3")
+        try:
+            return (path, os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            continue
+    raise FileExistsError("every name for the copy is taken")
+
+
+def exportMessage(handle):
+    # the message holds a copy of the handle, so the caller can close its own once this returns
+    message = QDBusMessage.createMethodCall(serviceState.SERVICE_NAME, serviceState.OBJECT_PATH, serviceState.INTERFACE, "ExportHistory")
+    message.setArguments([QDBusUnixFileDescriptor(handle)])
+    return message
+
+
+def exportErrorText(error):
+    return EXPORT_ERRORS.get(error, "Couldn't reach the battery service (" + error + ").")
+
+
+def removeQuietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def stateFrom(message):
@@ -189,6 +246,30 @@ class ServiceWatcher(QObject):
             onAnswer(levels, None if levels is not None else UNDECODABLE)
 
         dbusCalls.callLater(self.bus, message, onReply, self, HISTORY_TIMEOUT_MS)
+
+    def exportHistory(self, onAnswer, folder=None, now=None):
+        # onAnswer gets the saved file's path and None, or None and the text to show, from the event loop
+        try:
+            path, handle = openExport(downloadsFolder() if folder is None else folder, time.time() if now is None else now)
+        except OSError as error:
+            text = "Couldn't make the file to save the history in. " + (error.strerror or str(error)) + "."
+            QTimer.singleShot(0, lambda: onAnswer(None, text))
+            return
+        try:
+            message = exportMessage(handle)
+        finally:
+            os.close(handle)
+
+        def onReply(reply):
+            error = dbusCalls.failure(reply)
+            if (error is not None):
+                printLine("Couldn't save the history: " + error)
+                removeQuietly(path)
+                onAnswer(None, exportErrorText(error))
+                return
+            onAnswer(path, None)
+
+        dbusCalls.callLater(self.bus, message, onReply, self, EXPORT_TIMEOUT_MS)
 
     def fail(self):
         self.stateChanged.emit(None)
