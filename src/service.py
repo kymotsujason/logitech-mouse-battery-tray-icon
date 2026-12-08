@@ -13,6 +13,7 @@ from collections import OrderedDict
 from PyQt6.QtCore import QCoreApplication, QObject, QSocketNotifier, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBusAbstractAdaptor, QDBusConnection, QDBusMessage, QDBusUnixFileDescriptor
 
+import dbusCalls
 import history
 import serviceState
 from exceptionHooks import installExceptionHooks, printLine
@@ -329,6 +330,8 @@ def stateFolder(env):
 
 
 def serve(bus, receiverList):
+    # without the types, Qt 6.4 leaves ExportHistory out of the service's introspection
+    dbusCalls.registerTypes()
     # the bus exports the adaptor through its parent, so the caller keeps both alive for as long as it serves
     holder = ServiceObject()
     adaptor = BatteryService(holder, receiverList, bus)

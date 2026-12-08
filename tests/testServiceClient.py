@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -834,29 +835,42 @@ class ExportTests(unittest.TestCase):
         self.assertIn("update", serviceClient.exportErrorText(serviceState.UNKNOWN_METHOD))
         self.assertIn("update", serviceClient.exportErrorText(serviceState.ACCESS_DENIED))
 
-    def blockingCall(self):
-        # the service runs in this thread, so the terminal's blocking call has to keep the event loop going for it to answer
-        from PyQt6.QtDBus import QDBus
-        import dbusCalls
-        return mock.patch.object(dbusCalls, "call", lambda bus, message, timeoutMs: bus.call(message, QDBus.CallMode.BlockWithGui, timeoutMs))
+    def runExport(self):
+        # its own process, as the launcher runs it, since a type registered earlier in this process could let a call through that a fresh one can't make
+        home = os.path.join(self.folder, "home")
+        os.makedirs(os.path.join(home, "Downloads"), exist_ok=True)
+        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"), DBUS_SYSTEM_BUS_ADDRESS=self.privateBus.address, QT_QPA_PLATFORM="offscreen")
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "exportHistory.py")
+        env.pop("PYTHONPATH", None)
+        process = subprocess.Popen([sys.executable, "-B", "-s", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # the service answers from this process's event loop, so it keeps running while the export waits
+        deadline = time.monotonic() + 20
+        while (process.poll() is None and time.monotonic() < deadline):
+            QTest.qWait(20)
+        if (process.poll() is None):
+            process.kill()
+        output, errors = process.communicate()
+        return process.returncode, output, errors, os.path.join(home, "Downloads")
 
-    def testTheTerminalExportPrintsThePath(self):
-        import exportHistory
-        output = io.StringIO()
-        with mock.patch.object(sys, "stdout", output), self.blockingCall():
-            code = exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000)
-        saved = os.path.join(self.downloads, time.strftime("mouse-battery-history-%Y-%m-%d-%H%M%S.sqlite3", time.localtime(1790000000)))
-        self.assertEqual((code, output.getvalue().splitlines()[0]), (0, "Saved the history to " + saved))
-        self.assertGreater(os.path.getsize(saved), 0)
+    def testTheTerminalExportInItsOwnProcessSavesACopy(self):
+        self.recorder.stop()
+        self.recorder.store.lastAttempt = None
+        code, output, errors, downloads = self.runExport()
+        saved = [name for name in os.listdir(downloads) if name.startswith("mouse-battery-history-")]
+        self.assertEqual((code, len(saved)), (0, 1), errors)
+        self.assertEqual(output.splitlines()[0], "Saved the history to " + os.path.join(downloads, saved[0]))
+        import sqlite3
+        copy = sqlite3.connect(os.path.join(downloads, saved[0]))
+        try:
+            self.assertEqual(copy.execute("select key from mice").fetchall(), [("02bc524c",)])
+        finally:
+            copy.close()
 
     def testTheTerminalExportRemovesTheFileWhenRefused(self):
-        import exportHistory
         self.receiverList.recorder = history.Recorder(None)
-        errors = io.StringIO()
-        with mock.patch.object(sys, "stderr", errors), self.blockingCall():
-            code = exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000)
-        self.assertEqual((code, errors.getvalue()), (1, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE] + "\n"))
-        self.assertEqual(os.listdir(self.downloads), [])
+        code, output, errors, downloads = self.runExport()
+        self.assertEqual((code, errors), (1, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE] + "\n"))
+        self.assertEqual(os.listdir(downloads), [])
 
     def testTheDownloadsFolderFallsBackToHome(self):
         with mock.patch.object(serviceClient.QStandardPaths, "writableLocation", return_value=""):

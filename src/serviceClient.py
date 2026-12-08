@@ -2,7 +2,7 @@ import json
 import os
 import time
 
-from PyQt6.QtCore import QObject, QStandardPaths, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QStandardPaths, QTimer, QVariant, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBusConnection, QDBusError, QDBusMessage, QDBusServiceWatcher, QDBusUnixFileDescriptor
 
 import dbusCalls
@@ -91,7 +91,8 @@ def openExport(folder, now):
 def exportMessage(handle):
     # the message holds a copy of the handle, so the caller can close its own once this returns
     message = QDBusMessage.createMethodCall(serviceState.SERVICE_NAME, serviceState.OBJECT_PATH, serviceState.INTERFACE, "ExportHistory")
-    message.setArguments([QDBusUnixFileDescriptor(handle)])
+    dbusCalls.registerTypes()
+    message.setArguments([QVariant(QDBusUnixFileDescriptor(handle))])
     return message
 
 

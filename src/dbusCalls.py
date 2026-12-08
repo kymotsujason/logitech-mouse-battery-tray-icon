@@ -1,7 +1,12 @@
 from PyQt6.QtCore import QTimer
-from PyQt6.QtDBus import QDBus, QDBusMessage, QDBusPendingCallWatcher, QDBusPendingReply, QDBusVariant
+from PyQt6.QtDBus import QDBus, QDBusArgument, QDBusMessage, QDBusPendingCallWatcher, QDBusPendingReply, QDBusVariant
 
 DEFAULT_TIMEOUT_MS = 2000
+
+
+def registerTypes():
+    # Qt 6.4 registers its D-Bus types, such as QDBusUnixFileDescriptor, only once something is marshalled, and until then PyQt 6.4 and 6.6 pass a descriptor as a Python object the bus can't carry, so an array is marshalled first
+    QDBusArgument().add([0])
 
 
 def plain(value):
