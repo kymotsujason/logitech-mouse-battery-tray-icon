@@ -140,11 +140,17 @@ class ReplayTests(unittest.TestCase):
             gc.collect()
         self.assertEqual([str(each.message) for each in caught if issubclass(each.category, ResourceWarning)], [])
 
-    def testAMonthInIsStillLearningButShowsUseAndChargeTime(self):
+    def testAWeekInShowsUseAndChargeTimeAheadOfTheLearningLine(self):
+        summary = Replay(self.folder).run(7)
+        result = health.assess(summary, hidpp.BatteryReading(100, 0), START + 7 * DAY)
+        self.assertEqual([line.kind for line in result.lines], [health.INFO, health.INFO, health.LEARNING])
+        self.assertEqual(result.lines[2].text, "Still learning. The first wear check needs about 2 more charges.")
+
+    def testAMonthInGivesAnEarlyLookAlongWithUseAndChargeTime(self):
         summary = Replay(self.folder).run(30)
         result = health.assess(summary, hidpp.BatteryReading(100, 0), START + 30 * DAY)
-        self.assertEqual([line.kind for line in result.lines], [health.LEARNING, health.INFO, health.INFO])
-        self.assertEqual(result.lines[0].text, "Still learning. The wear check needs about 3 more charges.")
+        self.assertEqual([(line.kind, line.text) for line in result.lines][0], (health.GOOD, health.EARLY_GOOD_TEXT))
+        self.assertEqual([line.kind for line in result.lines], [health.GOOD, health.INFO, health.INFO])
 
     def testTheSameUnevenCurveAllTheWayThroughIsDoingWell(self):
         summary = Replay(self.folder).run(120)
@@ -174,25 +180,30 @@ class ReplayTests(unittest.TestCase):
 
 class SimulationTests(unittest.TestCase):
     # one figure per session, with the noise shared by every bucket, which is the case where taking the median across buckets doesn't help
+    # the early check runs from its 12th session until the full one is ready, so both count towards a warning
     def everWarns(self, figures):
-        for count in range(history.BASELINE_SESSIONS + history.WINDOW_SESSIONS + history.WINDOWS - 1, len(figures) + 1):
+        for count in range(health.EARLY_READY_SESSIONS, len(figures) + 1):
             shown = figures[:count]
             buckets = [history.bucketEntry(top, [value * base for value in shown]) for top, base in ((80, 6.0), (70, 8.0), (60, 5.0))]
-            if (health.drainLine(health.comparison(buckets)) is not None):
+            if (health.drainLine(health.staged(buckets)) is not None):
                 return True
         return False
 
-    def share(self, wear, seed):
+    def share(self, wear, seed, sessions=SESSIONS_A_YEAR):
         noise = random.Random(seed)
         warned = 0
         histories = 1000
         for history_ in range(histories):
-            figures = [(1 - (1 - wear) * session / SESSIONS_A_YEAR) * noise.uniform(0.8, 1.2) for session in range(SESSIONS_A_YEAR)]
+            figures = [(1 - (1 - wear) * session / SESSIONS_A_YEAR) * noise.uniform(0.8, 1.2) for session in range(sessions)]
             warned += self.everWarns(figures)
         return warned / histories
 
     def testUnderOneInTwentyHealthyBatteriesEverWarnInAYear(self):
         self.assertLess(self.share(1.0, 1), 0.05)
+
+    def testUnderOneInFiftyHealthyBatteriesWarnBeforeTheFullCheckIsReady(self):
+        # measured at 1.2% on 2026-12-07, while a line at 20% less warned 7.3%
+        self.assertLess(self.share(1.0, 1, health.READY_SESSIONS - 1), 0.02)
 
     def testAThirtyPercentLossOverAYearWarnsNearlyEveryone(self):
         self.assertGreater(self.share(0.7, 2), 0.95)

@@ -73,6 +73,9 @@ SESSION_STEPS = 3
 BASELINE_SESSIONS = 20
 WINDOW_SESSIONS = 20
 WINDOWS = 3
+# the early check compares smaller groups, so it's ready after about a dozen charges instead of 42, and health.py gives it wider lines
+EARLY_BASELINE_SESSIONS = 5
+EARLY_WINDOW_SESSIONS = 5
 LARGE_STEP = 5
 LARGE_STEP_COUNT = 20
 SESSION_DAYS = 90
@@ -1495,13 +1498,19 @@ def bucketEntries(rows, bucketOf, buckets):
     return [bucketEntry(bucket, [statistics.median(values) for values in perBucket[bucket].values() if len(values) >= SESSION_STEPS]) for bucket in buckets]
 
 
-def bucketEntry(bucket, figures):
-    # the baseline is the first 20 sessions, and the three windows of 20 end at the newest session and the two before it, so they overlap each other but never the baseline
-    first = statistics.median(figures[:BASELINE_SESSIONS]) if len(figures) >= BASELINE_SESSIONS else None
+def baselineAndWindows(figures, baselineSessions, windowSessions):
+    # the baseline is the first sessions, and the three windows end at the newest session and the two before it, so they overlap each other but never the baseline
+    first = statistics.median(figures[:baselineSessions]) if len(figures) >= baselineSessions else None
     last = None
-    if (len(figures) >= BASELINE_SESSIONS + WINDOW_SESSIONS + WINDOWS - 1):
-        last = [statistics.median(figures[len(figures) - WINDOW_SESSIONS - back:len(figures) - back]) for back in range(WINDOWS)]
-    return {"bucket": bucket, "sessions": len(figures), "first": first, "last": last}
+    if (len(figures) >= baselineSessions + windowSessions + WINDOWS - 1):
+        last = [statistics.median(figures[len(figures) - windowSessions - back:len(figures) - back]) for back in range(WINDOWS)]
+    return first, last
+
+
+def bucketEntry(bucket, figures):
+    first, last = baselineAndWindows(figures, BASELINE_SESSIONS, WINDOW_SESSIONS)
+    earlyFirst, earlyLast = baselineAndWindows(figures, EARLY_BASELINE_SESSIONS, EARLY_WINDOW_SESSIONS)
+    return {"bucket": bucket, "sessions": len(figures), "first": first, "last": last, "earlyFirst": earlyFirst, "earlyLast": earlyLast}
 
 
 def emptyHistory(key):

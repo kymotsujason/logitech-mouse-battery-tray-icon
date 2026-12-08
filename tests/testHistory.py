@@ -2325,6 +2325,24 @@ class SummaryTests(RecorderCase):
         # medians of 0..19, 22..41, 21..40, and 20..39
         self.assertEqual((bucket["first"], bucket["last"]), (9.5, [31.5, 30.5, 29.5]))
 
+    def testTheEarlyCheckIsntReadyAtElevenSessions(self):
+        self.discharges(11, lambda i: float(i))
+        bucket = self.recorder.summary(KEY)["drain"]["buckets"][0]
+        # the early baseline is the median of 0..4, while its windows need 5 + 5 + 2 sessions
+        self.assertEqual((bucket["sessions"], bucket["earlyFirst"], bucket["earlyLast"], bucket["first"]), (11, 2.0, None, None))
+
+    def testTheEarlyCheckIsReadyAtTwelveSessions(self):
+        self.discharges(12, lambda i: float(i))
+        bucket = self.recorder.summary(KEY)["drain"]["buckets"][0]
+        # medians of 0..4, 7..11, 6..10, and 5..9
+        self.assertEqual((bucket["earlyFirst"], bucket["earlyLast"], bucket["last"]), (2.0, [9.0, 8.0, 7.0], None))
+
+    def testTheEarlyWindowsKeepFollowingTheNewestSessions(self):
+        self.discharges(42, lambda i: float(i))
+        bucket = self.recorder.summary(KEY)["drain"]["buckets"][0]
+        # medians of 0..4, 37..41, 36..40, and 35..39
+        self.assertEqual((bucket["earlyFirst"], bucket["earlyLast"]), (2.0, [39.0, 38.0, 37.0]))
+
     def testDropsGoToTheBucketTheirStartFallsIn(self):
         for fromPercent, bucket in ((80, 80), (71, 80), (70, 70), (21, 30)):
             self.assertEqual(history.drainBucket(fromPercent), bucket)

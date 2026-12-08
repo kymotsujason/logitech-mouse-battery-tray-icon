@@ -9,6 +9,9 @@ import mice
 
 DRAIN_LINE = 0.85
 CHARGE_LINE = 1.15
+# the early check rests on medians of 5 charges instead of 20, so only a larger change counts
+EARLY_DRAIN_LINE = 0.75
+EARLY_CHARGE_LINE = 1.25
 READY_BUCKETS = 3
 ERROR_DAYS = 7
 SLOW_READINGS = 5
@@ -30,6 +33,8 @@ SYMBOL_CLOCK = "clock"
 CHARGING_ERROR_TEXT = "The mouse reported a charging error recently."
 CHARGING_SLOW_TEXT = "The mouse reported charging slowly during its last charge. Try another cable or charger."
 GOOD_TEXT = "The battery is doing as well as when tracking began."
+EARLY_GOOD_TEXT = "So far the battery is doing about as well as when tracking began."
+EARLY_LEAD = "Early figures suggest "
 ROUGH_TEXT = "This mouse reports only rough levels, so drain and charge speed can't be measured."
 VOLTAGE_TEXT = "This mouse reports only its voltage, so drain and charge speed can't be measured."
 NO_WAKES_TEXT = "This mouse doesn't say when it wakes, so drain can't be measured. Charging speed still can."
@@ -42,6 +47,7 @@ WEAR_DEPTH_TEXT = "Still learning. The wear check needs charges that run the bat
 CAPABILITY_TEXTS = (ROUGH_TEXT, VOLTAGE_TEXT, NO_WAKES_TEXT, UPOWER_NO_SLEEP_TEXT, LARGE_STEPS_TEXT, WAKES_UNSEEN_TEXT)
 USE_FRESH_DAYS = 7
 READY_SESSIONS = history.BASELINE_SESSIONS + history.WINDOW_SESSIONS + history.WINDOWS - 1
+EARLY_READY_SESSIONS = history.EARLY_BASELINE_SESSIONS + history.EARLY_WINDOW_SESSIONS + history.WINDOWS - 1
 
 
 @dataclass(frozen=True)
@@ -75,15 +81,18 @@ def powerLabel(power):
     return "charger"
 
 
-def bucketRatios(entry):
-    if (not entry.get("first") or not entry.get("last")):
+def bucketRatios(entry, early=False):
+    # a summary from a service older than the early check has no early fields, so it gets no early figures
+    first = entry.get("earlyFirst" if early else "first")
+    last = entry.get("earlyLast" if early else "last")
+    if (not first or not last):
         return None
-    return [last / entry["first"] for last in entry["last"]]
+    return [value / first for value in last]
 
 
-def comparison(buckets):
+def comparison(buckets, early=False):
     # a figure only ever compares a stretch of the battery with the same stretch, and three ready stretches make a comparison
-    ready = [ratios for ratios in (bucketRatios(entry) for entry in buckets) if ratios is not None]
+    ready = [ratios for ratios in (bucketRatios(entry, early) for entry in buckets) if ratios is not None]
     if (len(ready) < READY_BUCKETS):
         return None
     return [statistics.median(ratios[index] for ratios in ready) for index in range(len(ready[0]))]
@@ -103,26 +112,44 @@ def alertLine(summary, now):
     return None
 
 
-def drainLine(figures):
+def staged(buckets):
+    # the full check replaces the early one once it's ready, and None means neither is
+    figures = comparison(buckets)
+    if (figures is not None):
+        return (figures, False)
+    figures = comparison(buckets, early=True)
+    return None if figures is None else (figures, True)
+
+
+def opening(text, early):
+    return EARLY_LEAD + text[0].lower() + text[1:] if early else text
+
+
+def drainLine(stage):
     # every figure has to cross the line, so a verdict holds for three sessions in a row
-    if (figures is None or not all(figure <= DRAIN_LINE for figure in figures)):
+    if (stage is None):
+        return None
+    figures, early = stage
+    if (not all(figure <= (EARLY_DRAIN_LINE if early else DRAIN_LINE) for figure in figures)):
         return None
     n = round(100 * (1 - figures[0]))
-    return Line(DRAIN, "A charge lasts about " + str(n) + "% less than when tracking began. If the mouse's report rate, lighting, and how you use it haven't changed, the battery may be wearing.")
+    return Line(DRAIN, opening("A charge lasts about " + str(n) + "% less than when tracking began.", early) + " If the mouse's report rate, lighting, and how you use it haven't changed, the battery may be wearing.")
 
 
-def chargeLine(comparisons):
-    ready = {power: figures for power, figures in comparisons.items() if figures is not None}
-    slower = [power for power, figures in ready.items() if all(figure >= CHARGE_LINE for figure in figures)]
+def chargeLine(stages):
+    ready = {power: stage for power, stage in stages.items() if stage is not None}
+    slower = [power for power, (figures, early) in ready.items() if all(figure >= (EARLY_CHARGE_LINE if early else CHARGE_LINE) for figure in figures)]
     if (not slower):
         return None
-    n = min(round(100 * (ready[power][0] - 1)) for power in slower)
+    n = min(round(100 * (ready[power][0][0] - 1)) for power in slower)
+    # a verdict that rests on any early figure says so
+    early = any(ready[power][1] for power in slower)
     if (len(ready) == 1):
-        return Line(CHARGE_LINE_KIND, "Charging takes about " + str(n) + "% longer than it used to. Try another cable or charger, and if that doesn't help, the battery may be wearing.")
+        return Line(CHARGE_LINE_KIND, opening("Charging takes about " + str(n) + "% longer than it used to.", early) + " Try another cable or charger, and if that doesn't help, the battery may be wearing.")
     if (len(slower) < len(ready)):
         names = " and the ".join(powerLabel(power) for power in slower)
-        return Line(CHARGE_LINE_KIND, "Charging on the " + names + " takes about " + str(n) + "% longer than it used to. Try another cable or charger.")
-    return Line(CHARGE_LINE_KIND, "Charging takes about " + str(n) + "% longer than it used to, so the battery may be wearing.")
+        return Line(CHARGE_LINE_KIND, opening("Charging on the " + names + " takes about " + str(n) + "% longer than it used to.", early) + " Try another cable or charger.")
+    return Line(CHARGE_LINE_KIND, opening("Charging takes about " + str(n) + "% longer than it used to, so the battery may be wearing.", early))
 
 
 def drainMessage(summary, reading, hasUse):
@@ -148,8 +175,11 @@ def drainMessage(summary, reading, hasUse):
         if (counts and counts[0] > 0):
             return Line(LEARNING, WEAR_DEPTH_TEXT)
         return Line(LEARNING, WEAR_STARTS_TEXT if hasUse else FIRST_FIGURES_TEXT)
+    if (best < EARLY_READY_SESSIONS):
+        left = EARLY_READY_SESSIONS - best
+        return Line(LEARNING, "Still learning. The first wear check needs about " + str(left) + " more " + ("charge" if left == 1 else "charges") + ".")
     left = max(1, READY_SESSIONS - best)
-    return Line(LEARNING, "Still learning. The wear check needs about " + str(left) + " more " + ("charge" if left == 1 else "charges") + ".")
+    return Line(LEARNING, "Still learning. The full wear check needs about " + str(left) + " more " + ("charge" if left == 1 else "charges") + ".")
 
 
 def useLine(summary, reading, now):
@@ -187,28 +217,35 @@ def chargeTimeLine(summary):
 
 
 def healthLines(summary, reading, now):
-    drainFigures = comparison(summary["drain"]["buckets"])
-    charges = {entry["power"]: comparison(entry["buckets"]) for entry in summary["charge"]}
+    drainStage = staged(summary["drain"]["buckets"])
+    charges = {entry["power"]: staged(entry["buckets"]) for entry in summary["charge"]}
     readyRanges = readyCount(summary["drain"]["buckets"])
     lines = []
-    for line in (alertLine(summary, now), drainLine(drainFigures), chargeLine(charges)):
+    for line in (alertLine(summary, now), drainLine(drainStage), chargeLine(charges)):
         if (line is not None):
             lines.append(line)
-    anyReady = drainFigures is not None or any(figures is not None for figures in charges.values())
-    if (not lines and anyReady):
+    stages = [stage for stage in [drainStage] + list(charges.values()) if stage is not None]
+    if (not lines and any(not early for figures, early in stages)):
         lines.append(Line(GOOD, GOOD_TEXT))
-    # a learning or capability message is the headline only when nothing else shows
+    elif (not lines and stages):
+        lines.append(Line(GOOD, EARLY_GOOD_TEXT))
     use = useLine(summary, reading, now)
     message = None
-    if (drainFigures is None):
+    if (drainStage is None or drainStage[1]):
         message = drainMessage(summary, reading, use is not None)
+    capability = message is not None and message.text in CAPABILITY_TEXTS
+    # a capability message explains the figures that are missing, so it comes before the ones that are there
+    if (capability):
         lines.append(message)
     # a drain figure next to a message saying drain can't be measured would contradict it
-    if (use is not None and (message is None or message.text not in CAPABILITY_TEXTS)):
+    if (use is not None and not capability):
         lines.append(use)
     charge = chargeTimeLine(summary)
     if (charge is not None):
         lines.append(charge)
+    # how long the wear check still needs matters less than the figures already measured, so it's the first to go when lines run out
+    if (message is not None and not capability):
+        lines.append(message)
     return lines[:3], readyRanges
 
 

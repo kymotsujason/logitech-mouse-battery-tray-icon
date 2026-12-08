@@ -20,6 +20,12 @@ def readyBuckets(tops, first, last):
     return [bucket(top, first, list(last), 42) for top in tops] + [bucket(top) for top in (80, 70, 60, 50, 40, 30)[len(tops):]]
 
 
+def earlyBuckets(tops, first, last, sessions=12):
+    # a bucket with only the early check ready, as the service sends it from 12 to 41 sessions
+    ready = [dict(bucket(top, sessions=sessions), earlyFirst=first, earlyLast=list(last)) for top in tops]
+    return ready + [bucket(top) for top in (80, 70, 60, 50, 40, 30)[len(tops):]]
+
+
 def summary(**changes):
     base = history.emptyHistory("02bc524c")
     base["wakeSupport"] = True
@@ -65,7 +71,7 @@ class LineTests(unittest.TestCase):
 
     def testLearningWithAUseFigureButNoSessionsSaysTheWearCheckStarts(self):
         monthly = [{"month": "2026-10", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}]
-        self.assertEqual(self.lines(summary(monthly=monthly))[0][0], (health.LEARNING, "Still learning. The wear check starts after a few more charges."))
+        self.assertEqual(self.lines(summary(monthly=monthly))[0][-1], (health.LEARNING, "Still learning. The wear check starts after a few more charges."))
 
     def testLearningCountsDownTheChargesLeftInTheThirdBestRange(self):
         def learning(sessions):
@@ -73,10 +79,12 @@ class LineTests(unittest.TestCase):
             value = summary(drain={"buckets": buckets, "largeSteps": False})
             return self.lines(value)[0]
         self.assertEqual(learning((0, 0, 0, 0, 0, 0)), [(health.LEARNING, "Still learning. The first figures come after a few charges.")])
-        self.assertEqual(learning((30, 20, 20, 20, 5, 0)), [(health.LEARNING, "Still learning. The wear check needs about 22 more charges.")])
-        self.assertEqual(learning((9, 5, 5, 0, 0, 0)), [(health.LEARNING, "Still learning. The wear check needs about 37 more charges.")])
-        self.assertEqual(learning((41, 41, 41, 0, 0, 0)), [(health.LEARNING, "Still learning. The wear check needs about 1 more charge.")])
-        self.assertEqual(learning((80, 60, 50, 0, 0, 0)), [(health.LEARNING, "Still learning. The wear check needs about 1 more charge.")])
+        self.assertEqual(learning((9, 5, 5, 0, 0, 0)), [(health.LEARNING, "Still learning. The first wear check needs about 7 more charges.")])
+        self.assertEqual(learning((11, 11, 11, 0, 0, 0)), [(health.LEARNING, "Still learning. The first wear check needs about 1 more charge.")])
+        self.assertEqual(learning((12, 12, 12, 0, 0, 0)), [(health.LEARNING, "Still learning. The full wear check needs about 30 more charges.")])
+        self.assertEqual(learning((30, 20, 20, 20, 5, 0)), [(health.LEARNING, "Still learning. The full wear check needs about 22 more charges.")])
+        self.assertEqual(learning((41, 41, 41, 0, 0, 0)), [(health.LEARNING, "Still learning. The full wear check needs about 1 more charge.")])
+        self.assertEqual(learning((80, 60, 50, 0, 0, 0)), [(health.LEARNING, "Still learning. The full wear check needs about 1 more charge.")])
 
     def testNoTextSaysBatteryRanges(self):
         for value in (summary(), summary(drain={"buckets": readyBuckets((80,), 30.0, (30.0, 30.0, 30.0)), "largeSteps": False})):
@@ -86,10 +94,10 @@ class LineTests(unittest.TestCase):
     def testTheUseLineComesFromTheNewestMonthWithADrainFigure(self):
         monthly = [{"month": "2026-09", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}, {"month": "2026-10", "drain": None, "charge": [], "drained": 0, "sessions": 1}]
         lines, symbol = self.lines(summary(monthly=monthly))
-        self.assertEqual(lines, [(health.LEARNING, "Still learning. The wear check starts after a few more charges."), (health.INFO, "A full charge gives about 42 hours of use.")])
+        self.assertEqual(lines, [(health.INFO, "A full charge gives about 42 hours of use."), (health.LEARNING, "Still learning. The wear check starts after a few more charges.")])
         self.assertEqual(symbol, health.SYMBOL_CLOCK)
         short = [{"month": "2026-10", "drain": 0.25, "charge": [], "drained": 0, "sessions": 1}]
-        self.assertEqual(self.lines(summary(monthly=short))[0][1], (health.INFO, "A full charge gives about 25 min of use."))
+        self.assertEqual(self.lines(summary(monthly=short))[0][0], (health.INFO, "A full charge gives about 25 min of use."))
 
     def testTheUseLineShowsNextToTheGoodLine(self):
         monthly = [{"month": "2026-10", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}]
@@ -137,11 +145,11 @@ class LineTests(unittest.TestCase):
         value = summary(monthly=monthly)
         lastDay = calendar.timegm((2027, 1, 7, 23, 59, 59, 0, 0, 0))
         nextDay = calendar.timegm((2027, 1, 8, 0, 0, 0, 0, 0, 0))
-        useText = lambda moment: health.assess(value, reading(), moment).lines[-1].text
+        useText = lambda moment: health.assess(value, reading(), moment).lines[0].text
         self.assertEqual(useText(lastDay), "A full charge gives about 42 hours of use.")
         self.assertEqual(useText(nextDay), "A full charge gives about 50 min of use.")
         # without an earlier month there's nothing to fall back on
-        self.assertEqual(health.assess(summary(monthly=monthly[1:]), reading(), lastDay).lines[-1].text, "A full charge gives about 50 min of use.")
+        self.assertEqual(health.assess(summary(monthly=monthly[1:]), reading(), lastDay).lines[0].text, "A full charge gives about 50 min of use.")
 
     def testAnUnchangedBatteryIsDoingWell(self):
         value = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (29.0, 30.0, 31.0)), "largeSteps": False})
@@ -246,6 +254,59 @@ class LineTests(unittest.TestCase):
         self.assertEqual(lines[0][1], health.CHARGING_ERROR_TEXT)
         self.assertTrue(lines[1][1].startswith("A charge lasts about 20% less"))
         self.assertEqual(lines[2][1], "A full charge gives about 42 hours of use.")
+
+
+    def testTheLearningLineIsTheFirstToGoWhenFiguresFillTheBox(self):
+        monthly = [{"month": "2026-10", "drain": 25.0, "charge": [[2, 0.42]], "drained": 0, "sessions": 1}]
+        lastCharge = {"kind": 1, "startAt": NOW - 3600, "endAt": NOW, "startPercent": 20, "endPercent": 100, "power": 2, "readingCount": 40, "slowCount": 0, "errorCount": 0, "inferred": 0}
+        value = summary(monthly=monthly, lastCharge=lastCharge, drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (29.0, 30.0, 31.0)), "largeSteps": False})
+        self.assertEqual([kind for kind, text in self.lines(value)[0]], [health.GOOD, health.INFO, health.INFO])
+        # with room left, the learning line comes after the figures
+        del value["lastCharge"]
+        self.assertEqual(self.lines(value)[0], [(health.GOOD, health.EARLY_GOOD_TEXT), (health.INFO, "A full charge gives about 42 hours of use."), (health.LEARNING, "Still learning. The full wear check needs about 30 more charges.")])
+
+
+class EarlyCheckTests(unittest.TestCase):
+    def lines(self, value):
+        result = health.assess(value, reading(), NOW)
+        return [(line.kind, line.text) for line in result.lines], result.symbol
+
+    def testAnUnchangedBatteryIsDoingWellSoFar(self):
+        value = summary(drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (29.0, 30.0, 31.0)), "largeSteps": False})
+        self.assertEqual(self.lines(value), ([(health.GOOD, health.EARLY_GOOD_TEXT), (health.LEARNING, "Still learning. The full wear check needs about 30 more charges.")], health.SYMBOL_CHECK))
+
+    def testADropTheFullCheckWouldWarnAboutIsntEnoughEarly(self):
+        # 20% less crosses the full check's line but not the early one
+        value = summary(drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (24.0, 24.0, 24.0)), "largeSteps": False})
+        self.assertEqual(self.lines(value)[0][0], (health.GOOD, health.EARLY_GOOD_TEXT))
+
+    def testALargeDropWarnsEarlyAndSaysTheFiguresAreEarly(self):
+        value = summary(drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (21.0, 21.0, 21.0)), "largeSteps": False})
+        lines, symbol = self.lines(value)
+        self.assertEqual((lines[0], symbol), ((health.DRAIN, "Early figures suggest a charge lasts about 30% less than when tracking began. If the mouse's report rate, lighting, and how you use it haven't changed, the battery may be wearing."), health.SYMBOL_WARNING))
+
+    def testOneEarlyFigureNotCrossingKeepsTheWarningOff(self):
+        value = summary(drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (21.0, 21.0, 24.0)), "largeSteps": False})
+        self.assertEqual(self.lines(value)[0][0], (health.GOOD, health.EARLY_GOOD_TEXT))
+
+    def testTheFullCheckReplacesTheEarlyOne(self):
+        buckets = [dict(entry, earlyFirst=30.0, earlyLast=[21.0, 21.0, 21.0]) for entry in readyBuckets((80, 70, 60), 30.0, (29.0, 30.0, 31.0))]
+        self.assertEqual(self.lines(summary(drain={"buckets": buckets, "largeSteps": False})), ([(health.GOOD, health.GOOD_TEXT)], health.SYMBOL_CHECK))
+
+    def testEarlyChargeLinesSayTheFiguresAreEarly(self):
+        single = summary(charge=[{"power": 2, "buckets": earlyBuckets((20, 30, 40), 0.5, (0.65, 0.65, 0.65))}])
+        self.assertEqual(self.lines(single)[0][0], (health.CHARGE_LINE_KIND, "Early figures suggest charging takes about 30% longer than it used to. Try another cable or charger, and if that doesn't help, the battery may be wearing."))
+        one = summary(charge=[{"power": 2, "buckets": earlyBuckets((20, 30, 40), 0.5, (0.65, 0.65, 0.65))}, {"power": 1, "buckets": earlyBuckets((20, 30, 40), 0.5, (0.5, 0.5, 0.5))}])
+        self.assertEqual(self.lines(one)[0][0][1], "Early figures suggest charging on the wireless charger takes about 30% longer than it used to. Try another cable or charger.")
+        both = summary(charge=[{"power": 2, "buckets": earlyBuckets((20, 30, 40), 0.5, (0.65, 0.65, 0.65))}, {"power": 1, "buckets": readyBuckets((20, 30, 40), 0.5, (0.6, 0.6, 0.6))}])
+        self.assertEqual(self.lines(both)[0][0][1], "Early figures suggest charging takes about 20% longer than it used to, so the battery may be wearing.")
+        # a 20% slower charge crosses only the full check's line
+        mild = summary(charge=[{"power": 2, "buckets": earlyBuckets((20, 30, 40), 0.5, (0.6, 0.6, 0.6))}])
+        self.assertEqual(self.lines(mild)[0][0], (health.GOOD, health.EARLY_GOOD_TEXT))
+
+    def testAFullFigureAnywhereMakesTheGoodLineFull(self):
+        value = summary(drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (30.0, 30.0, 30.0)), "largeSteps": False}, charge=[{"power": 2, "buckets": readyBuckets((20, 30, 40), 0.5, (0.5, 0.5, 0.5))}])
+        self.assertEqual(self.lines(value)[0][0], (health.GOOD, health.GOOD_TEXT))
 
 
 class FigureTests(unittest.TestCase):

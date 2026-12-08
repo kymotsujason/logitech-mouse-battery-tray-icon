@@ -156,7 +156,7 @@ class WindowTests(WindowCase):
         summary["monthly"] = [{"month": "2020-01", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}]
         self.watcher.answers["02bc524c"] = (summary, None)
         window = self.opened(entry())
-        self.assertEqual([label.text() for label in window.lineLabels], [health.CHARGING_ERROR_TEXT, health.WEAR_STARTS_TEXT, "A full charge gives about 42 hours of use."])
+        self.assertEqual([label.text() for label in window.lineLabels], [health.CHARGING_ERROR_TEXT, "A full charge gives about 42 hours of use.", health.WEAR_STARTS_TEXT])
         for label in window.lineLabels:
             self.assertTrue(label.isVisibleTo(window))
             self.assertGreater(label.height(), 0)
