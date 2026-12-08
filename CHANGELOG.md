@@ -2,7 +2,7 @@
 
 This file lists the changes in each release of Mouse Battery, newest first.
 
-## Unreleased
+## 1.2.5, 2026-12-08
 
 ### Added
 
