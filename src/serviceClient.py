@@ -48,8 +48,36 @@ def decodeFrom(reply, key, version):
     return decoded
 
 
+def isNumber(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def earlyFiguresValid(entry):
+    # a service from before the early check sends neither field, and the current one sends a number or None and a list of numbers or None
+    if (not isinstance(entry, dict)):
+        return True
+    first = entry.get("earlyFirst")
+    last = entry.get("earlyLast")
+    if (first is not None and not isNumber(first)):
+        return False
+    return last is None or (isinstance(last, list) and all(isNumber(value) for value in last))
+
+
 def historyFrom(reply, key):
-    return decodeFrom(reply, key, history.HISTORY_VERSION)
+    decoded = decodeFrom(reply, key, history.HISTORY_VERSION)
+    if (decoded is None):
+        return None
+    groups = []
+    drain = decoded.get("drain")
+    if (isinstance(drain, dict)):
+        groups.append(drain.get("buckets"))
+    charge = decoded.get("charge")
+    if (isinstance(charge, list)):
+        groups.extend(entry.get("buckets") for entry in charge if isinstance(entry, dict))
+    for buckets in groups:
+        if (isinstance(buckets, list) and not all(earlyFiguresValid(entry) for entry in buckets)):
+            return None
+    return decoded
 
 
 def levelsFrom(reply, key, rangeName):

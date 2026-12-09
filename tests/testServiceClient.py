@@ -744,6 +744,28 @@ class DecodeTests(testHistory.RecorderCase):
         summary["version"] = history.HISTORY_VERSION + 1
         self.assertIsNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
 
+    def testAMalformedEarlyFigureDoesntDecode(self):
+        self.event(0, 62)
+        summary = self.recorder.summary(testHistory.KEY)
+        summary["drain"]["buckets"][0].update(earlyFirst=1, earlyLast=12)
+        self.assertIsNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+        summary["drain"]["buckets"][0].update(earlyFirst="1", earlyLast=[1.0, 2.0])
+        self.assertIsNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+        summary["drain"]["buckets"][0].update(earlyFirst=1, earlyLast=[1.0, "x"])
+        self.assertIsNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+        summary["drain"]["buckets"][0].update(earlyFirst=1, earlyLast=[1.0, 2.0, 3.0])
+        self.assertIsNotNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+        summary["charge"] = [{"power": 2, "buckets": [{"bucket": 20, "sessions": 0, "first": None, "last": None, "earlyFirst": 1, "earlyLast": 12}]}]
+        self.assertIsNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+
+    def testAnOlderServiceWithoutEarlyFiguresStillDecodes(self):
+        self.event(0, 62)
+        summary = self.recorder.summary(testHistory.KEY)
+        for entry in summary["drain"]["buckets"]:
+            entry.pop("earlyFirst", None)
+            entry.pop("earlyLast", None)
+        self.assertIsNotNone(serviceClient.historyFrom(self.replyOf(summary), testHistory.KEY))
+
     def testTheVersionsAreTheOnesTheServiceWrites(self):
         self.event(0, 62)
         with mock.patch.object(history, "HISTORY_VERSION", 2), mock.patch.object(history, "LEVELS_VERSION", 3):
