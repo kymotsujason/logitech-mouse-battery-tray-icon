@@ -252,8 +252,7 @@ def differs(row, saved):
         return True
     if ((row.percent, row.level, row.charging) != (saved.percent, saved.level, saved.charging)):
         return True
-    # a power of None means the report didn't carry the byte, which says nothing about a change
-    if (row.power is not None and saved.power is not None and row.power != saved.power):
+    if (powerChanged(row, saved)):
         return True
     return row.millivolts is not None and saved.millivolts is not None and abs(row.millivolts - saved.millivolts) >= MILLIVOLT_STEP
 
@@ -263,7 +262,16 @@ def changesCodeOrPower(row, saved):
         return True
     if (row.charging != saved.charging):
         return True
-    return row.power is not None and saved.power is not None and row.power != saved.power
+    return powerChanged(row, saved)
+
+
+def powerChanged(row, saved):
+    # a power of None means the report didn't carry the byte, which says nothing about a change, while a nonzero byte after a report without one is the first sign of the dock or the cable
+    if (row.power is None):
+        return False
+    if (saved.power is None):
+        return row.power != 0
+    return row.power != saved.power
 
 
 class Store:
