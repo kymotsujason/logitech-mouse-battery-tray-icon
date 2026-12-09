@@ -16,7 +16,7 @@ This file lists the changes in each release of Mouse Battery, newest first.
 
 ### Fixed
 
-- A mouse that reads a few points higher after a rest, such as the PRO X Wireless or the MX Master 3S, no longer shows a charge in the battery window when its level falls back within 30 minutes while the service watches it. The charges it saved that way before are removed too, apart from any where the saved readings can't say which session each one belongs to, such as around a time the clock was set back, which are left as they were.
+- A mouse that reads a few points higher after a rest, such as the PRO X Wireless or the MX Master 3S, no longer shows a charge in the battery window when its level falls back within 30 minutes while the service watches it. A charge 1.2.5 saved across a rest is taken out when it was a single step of 5 on a mouse that only reports in steps of 5, or when the next discharge's saved steps show it falling back by half within 30 minutes, and every other charge stays.
 
 ## 1.2.5, 2026-12-08
 

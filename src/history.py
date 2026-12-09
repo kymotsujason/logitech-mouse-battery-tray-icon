@@ -150,6 +150,10 @@ def checkCopy(path):
     return None
 
 
+def chargesOn(key, count):
+    return hidpp.escapedText(key) + " (" + str(count) + (" charge" if count == 1 else " charges") + ")"
+
+
 def isCorruption(error):
     if (isinstance(error, CorruptHistory)):
         return True
@@ -482,14 +486,17 @@ class Store:
         if (not self.backUp()):
             return
         removed = 0
+        taken = []
         unchecked = []
         try:
             with self.transaction():
                 for mouseId, key in self.db.execute("select id, key from mice").fetchall():
-                    taken, left = rebuildMouse(self.db, mouseId)
-                    removed += taken
+                    count, left = rebuildMouse(self.db, mouseId)
+                    removed += count
+                    if (count):
+                        taken.append(chargesOn(key, count))
                     if (left):
-                        unchecked.append(hidpp.escapedText(key) + " (" + str(left) + (" charge" if left == 1 else " charges") + ")")
+                        unchecked.append(chargesOn(key, left))
                 self.db.execute("insert or replace into rules (id, version) values (0, ?)", (RULES_VERSION,))
         except sqlite3.Error as error:
             if (isCorruption(error)):
@@ -500,9 +507,10 @@ class Store:
             self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the history opens again")
             return
         self.rebuilds += 1
-        self.say("The history's charges were worked out again under this version's rules, which took out " + str(removed) + (" charge" if removed == 1 else " charges") + " saved across a rest, and the history before that was kept as " + rebuildBackup())
+        fromMice = ", from " + ("mouse " if len(taken) == 1 else "mice ") + ", ".join(taken) if taken else ""
+        self.say("The history's charges were worked out again under this version's rules, which took out " + str(removed) + (" charge" if removed == 1 else " charges") + " saved across a rest" + fromMice + ", and the history before that was kept as " + rebuildBackup())
         if (unchecked):
-            self.say("Some charges saved across a rest were left as they were, since the readings around them can't say which session saved them, such as after the clock was set back, on " + ("mouse " if len(unchecked) == 1 else "mice ") + ", ".join(unchecked))
+            self.say("Some charges saved across a rest that this version's rules don't save were left as they were, since the discharges saved on either side of them can't be joined into one from what they saved, on " + ("mouse " if len(unchecked) == 1 else "mice ") + ", ".join(unchecked))
 
     def recover(self, now):
         # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file

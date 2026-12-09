@@ -2631,7 +2631,7 @@ class RebuildTests(RecorderCase):
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
         self.assertIn((history.CHARGE, 0, 9001, 41, 47, None, 0, 0, 0, 1), live)
         self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertIn("took out 1 charge saved across a rest", self.errors.getvalue())
+        self.assertIn("took out 1 charge saved across a rest, from mouse " + KEY + " (1 charge), and", self.errors.getvalue())
         self.assertNotIn(OTHER, self.errors.getvalue())
 
     def testAReadingFromBeforeTheChargeCantTakeItOut(self):
@@ -2810,7 +2810,7 @@ class RebuildTests(RecorderCase):
     def testAnOldHistoryLosesTheChargeTheCurrentRulesDontSave(self):
         old, live = self.rebuiltLikeTheLiveRules(self.record)
         self.assertEqual(len(old), len(live) + 2)
-        self.assertIn("took out 1 charge saved across a rest", self.errors.getvalue())
+        self.assertIn("took out 1 charge saved across a rest, from mouse " + KEY + " (1 charge), and", self.errors.getvalue())
 
     def testARiseThatFellBackInAnOpenDischargeCarriesItsSavedState(self):
         def script():
