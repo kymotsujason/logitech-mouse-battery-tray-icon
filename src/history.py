@@ -401,6 +401,23 @@ class Store:
             return False
         return True
 
+    def snapshot(self):
+        # SQLite can be built without its serialize API, so the copy comes through the backup API into a file that's read back and removed
+        if (hasattr(self.db, "serialize")):
+            return self.db.serialize()
+        path = os.path.join(self.folder, "export.partial")
+        try:
+            self.copyInto(path)
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError as error:
+            raise sqlite3.OperationalError(str(error)) from error
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     def writeBackup(self, data):
         # written beside the history and moved into place, so a crash never leaves half a copy under the name
         partial = os.path.join(self.folder, rebuildBackup() + ".partial")
@@ -1344,12 +1361,12 @@ class Recorder(QObject):
         return levels
 
     def export(self):
-        # serialize reads through the write log, so the copy holds every commit, which copying the file alone would miss
+        # serialize and the backup API both read through the write log, so the copy holds every commit, which copying the file alone would miss
         self.followClock()
         if (not self.available()):
             raise HistoryUnavailable()
         try:
-            data = self.store.db.serialize()
+            data = self.store.snapshot()
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 self.markCorrupt(error)

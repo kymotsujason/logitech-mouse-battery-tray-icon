@@ -3042,6 +3042,37 @@ class RebuildTests(RecorderCase):
         self.assertEqual(kept, before)
         self.assertEqual(sorted(name for name in os.listdir(self.folder) if "partial" in name), [])
 
+    def testAnExportWorksWithoutSerializeAndTheBytesOpenAsADatabase(self):
+        self.record()
+        connect = sqlite3.connect
+
+        class WithoutSerialize:
+            def __init__(self, *args, **kwargs):
+                self.real = connect(*args, **kwargs)
+
+            def execute(self, *args):
+                return self.real.execute(*args)
+
+            def backup(self, target, **kwargs):
+                return self.real.backup(target.real, **kwargs)
+
+            def close(self):
+                self.real.close()
+        with mock.patch.object(sqlite3, "connect", WithoutSerialize):
+            self.reopen()
+            data = self.recorder.export()
+        self.assertEqual(sorted(name for name in os.listdir(self.folder) if "partial" in name), [])
+        path = os.path.join(self.folder, "exported-copy.db")
+        with open(path, "wb") as f:
+            f.write(data)
+        copy = connect(path)
+        try:
+            exported = copy.execute("select count(*) from readings").fetchone()[0]
+        finally:
+            copy.close()
+        self.assertGreater(exported, 0)
+        self.assertEqual(exported, self.recorder.store.db.real.execute("select count(*) from readings").fetchone()[0])
+
     def testACopyThatRunsOutOfMemoryNamesTheError(self):
         self.oldRules()
         self.reopenUnserializable(MemoryError())
