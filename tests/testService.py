@@ -699,6 +699,25 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertFalse(self.served[1].exporting)
         self.assertEqual(self.export()[0], [])
 
+    def testAWriterThatRaisesAnythingAnswersExportFailedAndFreesTheNextExport(self):
+        errors = io.StringIO()
+        closed = []
+        copies = []
+        realClose = os.close
+        realDup = os.dup
+
+        def dup(fd):
+            copies.append(realDup(fd))
+            return copies[-1]
+
+        with mock.patch.object(self.served[1].exportWriter, "start", side_effect=MemoryError("no thread")), mock.patch.object(sys, "stderr", errors), mock.patch.object(service.os, "dup", side_effect=dup), mock.patch.object(service.os, "close", side_effect=lambda fd: (closed.append(fd), realClose(fd))):
+            self.assertEqual(self.export()[0], serviceState.EXPORT_FAILED)
+        self.assertIn("no thread", errors.getvalue())
+        self.assertEqual(len(copies), 1)
+        self.assertIn(copies[0], closed)
+        self.assertFalse(self.served[1].exporting)
+        self.assertEqual(self.export()[0], [])
+
     def testAWriteThatTakesNothingFailsInsteadOfSpinning(self):
         path = os.path.join(self.folder, "stuck.sqlite3")
         handle = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)

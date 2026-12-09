@@ -230,18 +230,23 @@ class BatteryService(QDBusAbstractAdaptor):
             self.refuse(message, serviceState.EXPORT_FAILED, "Couldn't write the history to the file.")
             return
         message.setDelayedReply(True)
-        self.exporting = True
-        # Qt frees the message once the slot returns, so the writer carries every answer instead of the message
-        replies = (message.createReply(), message.createErrorReply(serviceState.INVALID_ARGS, EXPORT_FILE_TEXT), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file."))
+        replies = None
         try:
+            # Qt frees the message once the slot returns, so the writer carries every answer instead of the message
+            replies = (message.createReply(), message.createErrorReply(serviceState.INVALID_ARGS, EXPORT_FILE_TEXT), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file."))
+            self.exporting = True
             self.exportWriter.start(copy, data, replies)
-        except RuntimeError as error:
-            # a writer that never started never answers or frees the next export
+        except Exception as error:
+            # a writer that never started never answers or frees the next export, and a slot that raises can abort the service
             printLine("Couldn't start writing an exported history: " + str(error))
             try:
                 os.close(copy)
             except OSError:
                 pass
+            self.exporting = False
+            if (replies is None):
+                self.refuse(message, serviceState.EXPORT_FAILED, "Couldn't write the history to the file.")
+                return
             self.onExported(replies[2])
 
     def onExported(self, reply):
