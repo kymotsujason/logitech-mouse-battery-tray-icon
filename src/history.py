@@ -135,6 +135,21 @@ def rebuildBackup():
     return FILE_NAME + ".before-rebuild-" + str(RULES_VERSION)
 
 
+def checkCopy(path):
+    # a copy that fails its check is a reason to wait, never a sign the history itself is corrupt
+    try:
+        copied = sqlite3.connect(path)
+        try:
+            found = copied.execute("pragma quick_check").fetchall()
+        finally:
+            copied.close()
+    except sqlite3.Error as error:
+        return "the copy didn't pass its check: " + describe(error)
+    if (found != [("ok",)]):
+        return "the copy didn't pass its check: " + (str(found[0][0]).splitlines()[0] if found else "no answer")
+    return None
+
+
 def isCorruption(error):
     if (isinstance(error, CorruptHistory)):
         return True
@@ -393,12 +408,13 @@ class Store:
 
     def backUp(self):
         try:
-            # SQLite can be built without its serialize API, which leaves Python's connection without serialize, while the backup API is always there
-            self.writeBackup(self.db.serialize() if hasattr(self.db, "serialize") else None)
+            problem = self.writeBackup()
         except (OSError, MemoryError, sqlite3.Error) as error:
             if (isCorruption(error)):
                 raise
-            self.say("Couldn't keep a copy of the history before working out its charges again (" + describe(error) + "), so that waits until the history opens again")
+            problem = describe(error)
+        if (problem is not None):
+            self.say("Couldn't keep a copy of the history before working out its charges again (" + problem + "), so that waits until the history opens again")
             return False
         return True
 
@@ -419,15 +435,16 @@ class Store:
             except OSError:
                 pass
 
-    def writeBackup(self, data):
+    def writeBackup(self):
         # written beside the history and moved into place, so a crash never leaves half a copy under the name
         partial = os.path.join(self.folder, rebuildBackup() + ".partial")
         try:
-            if (data is None):
-                self.copyInto(partial)
-            else:
-                with open(partial, "wb") as f:
-                    f.write(data)
+            self.copyInto(partial)
+            # a read error part way through mustn't leave a broken copy as the only history from before the rebuild, so only a copy that passes its check takes the name
+            problem = checkCopy(partial)
+            if (problem is not None):
+                os.remove(partial)
+                return problem
             copy = os.open(partial, os.O_RDONLY)
             try:
                 os.fsync(copy)
@@ -440,12 +457,13 @@ class Store:
                 os.fsync(folder)
             finally:
                 os.close(folder)
-        except OSError:
+        except Exception:
             try:
                 os.remove(partial)
             except OSError:
                 pass
             raise
+        return None
 
     def copyInto(self, path):
         # a copy a crash left behind would be opened as a database instead of written over

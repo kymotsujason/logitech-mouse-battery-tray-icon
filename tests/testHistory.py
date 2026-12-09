@@ -3182,32 +3182,65 @@ class RebuildTests(RecorderCase):
         self.reopen()
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
 
-    def reopenUnserializable(self, error):
+    def testACopyThatFailsItsCheckPutsTheRebuildOff(self):
+        # a read error part way through a copy can leave pages that don't hold what the history does, which the check either reports or fails on
+        copyInto = history.Store.copyInto
+
+        def brokenPage(f, pageSize):
+            f.seek(pageSize)
+            f.write(b"\x0d" + b"\xff" * (pageSize - 1))
+
+        def wrongFreelist(f, pageSize):
+            f.seek(36)
+            f.write((7).to_bytes(4, "big"))
+
+        for damage, reported in ((brokenPage, "SQLITE_CORRUPT"), (wrongFreelist, "*** in database main ***")):
+            def damaged(store, path):
+                copyInto(store, path)
+                with open(path, "r+b") as f:
+                    f.seek(16)
+                    damage(f, int.from_bytes(f.read(2), "big"))
+            self.startOver()
+            self.oldRules()
+            before = self.sessions()
+            with mock.patch.object(history.Store, "copyInto", damaged):
+                self.reopen()
+            self.assertEqual(self.sessions(), before)
+            self.assertIsNone(self.rulesVersion())
+            self.assertIn("the copy didn't pass its check: " + reported + "), so that waits", self.errors.getvalue())
+            self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
+            self.event(17400, 97)
+            self.assertEqual(self.rows()[-1][2], 97)
+            self.reopen()
+            self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def reopenUncopyable(self, error):
         connect = sqlite3.connect
 
-        class Unserializable:
+        class Uncopyable:
             def __init__(self, *args, **kwargs):
                 self.real = connect(*args, **kwargs)
 
             def execute(self, *args):
                 return self.real.execute(*args)
 
-            def serialize(self):
+            def backup(self, target, **kwargs):
                 raise error
 
             def close(self):
                 self.real.close()
-        with mock.patch.object(sqlite3, "connect", Unserializable):
+        with mock.patch.object(sqlite3, "connect", Uncopyable):
             self.reopen()
 
     def testACopyTheDatabaseCantMakePutsTheRebuildOffAndKeepsItOpen(self):
-        # SQLite answers a serialize it can't allocate with this error, and the history it couldn't copy still opens and saves
+        # a read error stops SQLite's backup API, and the history it couldn't copy still opens and saves
         self.oldRules()
         before = self.sessions()
-        self.reopenUnserializable(sqlite3.OperationalError("unable to serialize 'main'"))
+        self.reopenUncopyable(sqlite3.OperationalError("disk I/O error"))
         self.assertEqual(self.sessions(), before)
         self.assertIsNone(self.rulesVersion())
-        self.assertIn("unable to serialize 'main'), so that waits until the history opens again", self.errors.getvalue())
+        self.assertIn("disk I/O error), so that waits until the history opens again", self.errors.getvalue())
+        self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
         self.event(17400, 97)
         self.assertEqual(self.rows()[-1][2], 97)
 
@@ -3273,7 +3306,7 @@ class RebuildTests(RecorderCase):
 
     def testACopyThatRunsOutOfMemoryNamesTheError(self):
         self.oldRules()
-        self.reopenUnserializable(MemoryError())
+        self.reopenUncopyable(MemoryError())
         self.assertIsNone(self.rulesVersion())
         self.assertIn("(MemoryError)", self.errors.getvalue())
 
