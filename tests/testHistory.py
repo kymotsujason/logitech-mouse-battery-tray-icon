@@ -3825,6 +3825,22 @@ class SummaryTests(RecorderCase):
         # medians of 0..4, 37..41, 36..40, and 35..39
         self.assertEqual((bucket["earlyFirst"], bucket["earlyLast"]), (2.0, [39.0, 38.0, 37.0]))
 
+    def testTheEarlyCheckTakesSessionsInTheOrderTheyWereSaved(self):
+        # a clock set back gives a newer session dates before an older one's, as the first and last sessions here
+        def dates(i):
+            return {0: 11, 11: 0}.get(i, i) * 1000
+
+        for i in range(12):
+            session = self.addSession(history.DISCHARGE, dates(i), dates(i) + 900)
+            charge = self.addSession(history.CHARGE, dates(i) + 500, dates(i) + 900, 20, 80)
+            for j in range(3):
+                self.addStep(session, history.DISCHARGE, dates(i) + j + 1, float(i), 75 - j, 74 - j)
+                self.addStep(charge, history.CHARGE, dates(i) + 500 + j, float(i), 25 + j, 26 + j)
+        summary = self.recorder.summary(KEY)
+        for bucket in (summary["drain"]["buckets"][0], summary["charge"][0]["buckets"][0]):
+            # medians of 0..4, 7..11, 6..10, and 5..9
+            self.assertEqual((bucket["earlyFirst"], bucket["earlyLast"]), (2.0, [9.0, 8.0, 7.0]))
+
     def testDropsGoToTheBucketTheirStartFallsIn(self):
         for fromPercent, bucket in ((80, 80), (71, 80), (70, 70), (21, 30)):
             self.assertEqual(history.drainBucket(fromPercent), bucket)
@@ -3850,7 +3866,8 @@ class SummaryTests(RecorderCase):
             for j in range(3):
                 self.addStep(session, history.CHARGE, power * 10000 + j + 1, 0.5 * power, 25 + j, 26 + j)
         charge = self.recorder.summary(KEY)["charge"]
-        self.assertEqual([(entry["power"], entry["buckets"][0]["sessions"]) for entry in charge], [(1, 1), (2, 1)])
+        # in the order the sessions were saved, whatever their dates
+        self.assertEqual([(entry["power"], entry["buckets"][0]["sessions"]) for entry in charge], [(2, 1), (1, 1)])
 
     def largeSteps(self, session, at=1):
         for j in range(history.LARGE_STEP_COUNT):

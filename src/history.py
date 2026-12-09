@@ -2013,10 +2013,11 @@ def readSummary(db, entry, key, now):
     # a lookup that hasn't answered keeps the saved wakeSupport, while no drop can be measured until one does
     summary["wakesVisible"] = entry is None or not entry.track.wakesUnseen
     summary["open"] = openSummary(db, mouseId)
-    drops = db.execute("select session, fromPercent, minutesPerPercent from steps where mouseId = ? and kind = 0 and unbroken = 1 and fromPercent <= 80 and toPercent >= 20 order by at, seq", (mouseId,)).fetchall()
+    # sessions are numbered in the order they were saved, which their dates lose once a reboot sets the clock back behind them, and the wear checks compare the first sessions with the newest
+    drops = db.execute("select session, fromPercent, minutesPerPercent from steps where mouseId = ? and kind = 0 and unbroken = 1 and fromPercent <= 80 and toPercent >= 20 order by session, at, seq", (mouseId,)).fetchall()
     sizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0 order by at desc, seq desc limit ?", (mouseId, LARGE_STEP_COUNT))]
     summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": len(sizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in sizes)}
-    rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80 order by steps.at, steps.seq", (mouseId,)).fetchall()
+    rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80 order by steps.session, steps.at, steps.seq", (mouseId,)).fetchall()
     powers = []
     for power, sessionId, fromPercent, minutes in rises:
         if (power not in powers):
