@@ -3108,6 +3108,30 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(36000 + 9 * 3600, history.ORIGIN_ASLEEP)
         self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
 
+    def testAWakeWithNoSleepBeforeItLeavesOutTheTimeSinceTheLastRow(self):
+        # the wake says the mouse slept, so the 12 hours from its last reading until then aren't use
+        session = self.addSession(history.DISCHARGE, 0, 50400, 100, 60)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        self.addReadingRow(0, percent=100)
+        self.addReadingRow(3600, percent=70)
+        self.addReadingRow(46800, history.ORIGIN_WAKE)
+        self.addReadingRow(46800, percent=70)
+        self.addReadingRow(50400, percent=60)
+        self.largeSteps(session)
+        self.assertEqual(self.monthDrain(), [("2027-01", 3.0)])
+
+    def testAWholeStepLeavesOutTheTimeBeforeAWakeWithNoSleep(self):
+        self.addSession(history.DISCHARGE, 0, 57600, 90, 70)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        for at, percent in ((0, 90), (3600, 85), (5400, 85)):
+            self.addReadingRow(at, percent=percent)
+        # the 12 hours before this wake were a sleep nobody saw
+        self.addReadingRow(48600, history.ORIGIN_WAKE)
+        for at, percent in ((48600, 85), (50400, 80), (54000, 75), (57600, 70)):
+            self.addReadingRow(at, percent=percent)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (80, 12.0), (75, 12.0)])
+
     def gapDischarge(self, afterGap, last):
         # watched from 0 to 2 h falling 100 to 80, away, then watched for an hour more
         session = self.addSession(history.DISCHARGE, 0, 23600, 100, last)

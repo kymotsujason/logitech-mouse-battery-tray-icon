@@ -1947,16 +1947,13 @@ def monthlySummary(db, mouseId):
 
 
 def awakeSeconds(rows, endAt):
-    # a mouse is awake from a reading or a wake until it's seen asleep or nothing watched it
+    # a mouse is awake from a reading or a wake until it's seen asleep or nothing watched it, and a wake with no sleep before it means a sleep went unseen after the last row
     total = 0
     since = None
     for at, origin, percent in rows:
-        if (origin in (ORIGIN_ASLEEP, ORIGIN_GAP)):
-            if (since is not None):
-                total += max(0, at - since)
-            since = None
-        elif (since is None):
-            since = at
+        if (since is not None and origin != ORIGIN_WAKE):
+            total += max(0, at - since)
+        since = None if origin in (ORIGIN_ASLEEP, ORIGIN_GAP) else at
     if (since is not None):
         total += max(0, endAt - since)
     return total
@@ -2159,14 +2156,11 @@ def stepRuns(rows):
     total = 0
     since = None
     for at, origin, percent, charging in rows:
-        if (since is not None):
+        # the same as awakeSeconds, where a wake with no sleep before it leaves out the time since the last row
+        if (since is not None and origin != ORIGIN_WAKE):
             total += max(0, at - since)
-            since = at
         awake.append(total)
-        if (origin in (ORIGIN_ASLEEP, ORIGIN_GAP)):
-            since = None
-        elif (since is None):
-            since = at
+        since = None if origin in (ORIGIN_ASLEEP, ORIGIN_GAP) else at
     runs = []
     marked = False
     gapped = False
