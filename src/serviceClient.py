@@ -108,12 +108,22 @@ def exportErrorText(error):
 
 def removeQuietly(path, identity):
     # the file can be moved and another put under its name before the answer comes, and that one isn't the copy's to remove
+    # gives back True when the copy is still there because it couldn't be removed
     try:
         found = os.stat(path, follow_symlinks=False)
-        if ((found.st_dev, found.st_ino) == identity):
-            os.unlink(path)
     except OSError:
-        pass
+        return False
+    if ((found.st_dev, found.st_ino) != identity):
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return True
+    return False
+
+
+def leftBehindText(path):
+    return "The unfinished file " + path + " is still there, so delete it yourself."
 
 
 def stateFrom(message):
@@ -274,8 +284,10 @@ class ServiceWatcher(QObject):
             error = dbusCalls.failure(reply)
             if (error is not None):
                 printLine("Couldn't save the history: " + error)
-                removeQuietly(path, identity)
-                onAnswer(None, exportErrorText(error))
+                text = exportErrorText(error)
+                if (removeQuietly(path, identity)):
+                    text += " " + leftBehindText(path)
+                onAnswer(None, text)
                 return
             onAnswer(path, None)
 

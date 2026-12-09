@@ -855,6 +855,26 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000), 1)
         self.assertOnlyTheReplacementIsLeft()
 
+    def refuseTheUnlink(self):
+        return mock.patch.object(serviceClient.os, "unlink", side_effect=PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+
+    def testARefusedExportSaysWhichFileItCouldntRemove(self):
+        self.receiverList.recorder = history.Recorder(None)
+        with self.refuseTheUnlink(), mock.patch.object(sys, "stderr", io.StringIO()):
+            path, error = self.export()
+        left = os.path.join(self.downloads, os.listdir(self.downloads)[0])
+        self.assertIsNone(path)
+        self.assertEqual(error, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE] + " " + serviceClient.leftBehindText(left))
+
+    def testTheTerminalExportSaysWhichFileItCouldntRemove(self):
+        import exportHistory
+        refused = QDBusMessage.createError(serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
+        errors = io.StringIO()
+        with self.refuseTheUnlink(), mock.patch.object(exportHistory.dbusCalls, "call", return_value=refused), mock.patch.object(sys, "stderr", errors):
+            self.assertEqual(exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000), 1)
+        left = os.path.join(self.downloads, os.listdir(self.downloads)[0])
+        self.assertEqual(errors.getvalue(), serviceClient.exportErrorText(serviceState.HISTORY_UNAVAILABLE) + "\n" + serviceClient.leftBehindText(left) + "\n")
+
     def testAFolderItCantWriteInSaysSo(self):
         self.watcher.exportHistory(lambda path, error: self.answers.append((path, error)), os.path.join(self.folder, "missing"), 1790000000)
         self.assertEqual(self.answers, [])

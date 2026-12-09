@@ -25,8 +25,10 @@ def exportHistory(bus, folder, now):
     reply = dbusCalls.call(bus, message, serviceClient.EXPORT_TIMEOUT_MS)
     error = dbusCalls.failure(reply)
     if (error is not None):
-        serviceClient.removeQuietly(path, identity)
+        left = serviceClient.removeQuietly(path, identity)
         print(serviceClient.exportErrorText(error), file=sys.stderr)
+        if (left):
+            print(serviceClient.leftBehindText(path), file=sys.stderr)
         return 1
     print("Saved the history to " + path)
     print("It shows when each mouse was used and charged, so send it only to someone you trust.")
