@@ -66,6 +66,11 @@ class LauncherTests(unittest.TestCase):
                 result = subprocess.run(["sh", self.launcher, command, extra], capture_output=True, text=True)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", "Usage: logitech-mouse-battery [check | export | --version]\n"))
 
+    def testExtraArgumentsToTheVersionOrTheTrayPrintTheUsageAndRunNothing(self):
+        for args in (("--version", "extra"), ("", "extra"), ("", "")):
+            result = subprocess.run(["sh", self.launcher, *args], capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", "Usage: logitech-mouse-battery [check | export | --version]\n"), args)
+
     def testTheLauncherIsExecutable(self):
         self.assertTrue(os.access(LAUNCHER, os.X_OK))
 

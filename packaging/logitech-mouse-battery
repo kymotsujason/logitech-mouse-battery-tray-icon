@@ -9,6 +9,7 @@ usage() {
 
 case "$1" in
     "")
+        [ "$#" -eq 0 ] || usage
         exec /usr/bin/python3 -B -s "$APP_DIR/tray.py"
         ;;
     check)
@@ -20,6 +21,7 @@ case "$1" in
         exec /usr/bin/python3 -B -s "$APP_DIR/exportHistory.py"
         ;;
     --version)
+        [ "$#" -eq 1 ] || usage
         sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' "$APP_DIR/version.py"
         ;;
     *)
