@@ -2723,6 +2723,13 @@ class SmoothTests(unittest.TestCase):
         # the 80 step took 1000 awake seconds, so the 85 before it falls a point every 200, and nothing falls while asleep or unwatched
         self.assertEqual(history.smoothPercents(rows), [87.5, None, None, 85.5, 82.5, None, 80.5, 77.5])
 
+    def testAStepLeftAcrossAMarkerFallsAtTheMeasuredPace(self):
+        for marker in (history.ORIGIN_GAP, history.ORIGIN_ASLEEP, history.ORIGIN_WAKE):
+            with self.subTest(marker=marker):
+                rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0), (7560, history.ORIGIN_READ, 80, 0), (7600, marker, None, None), (20000, history.ORIGIN_READ, 75, 0), (23600, history.ORIGIN_EVENT, 70, 0)]
+                # nobody saw when the 80 step ended, so it falls at the 85 step's 720 seconds a point instead of over its own watched seconds
+                self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 82.0, None, 77.5, 72.5])
+
     def testTheOpenStepFallsAtTheMeasuredPaceAndStopsAtItsBottom(self):
         rows = [(0, history.ORIGIN_EVENT, 90, 0), (1200, history.ORIGIN_EVENT, 85, 0), (2400, history.ORIGIN_EVENT, 80, 0), (3000, history.ORIGIN_READ, 80, 0), (9000, history.ORIGIN_READ, 80, 0)]
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 80.0, 77.5])
@@ -2911,6 +2918,18 @@ class SummaryTests(RecorderCase):
         self.assertEqual(buckets[70], 1)
         estimates, drops = history.largeStepFigures(self.database, 1)
         self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(80, 12.0), (70, 12.0)])
+
+    def testAStepFallenIntoOrOutOfAcrossAGapIsntWhole(self):
+        session = self.addSession(history.DISCHARGE, 0, 27200, 90, 65)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        for at, percent in ((0, 90), (3600, 85), (7200, 80)):
+            self.addReadingRow(at, percent=percent)
+        # the mouse was away, such as on another computer, and came back a step lower
+        self.addReadingRow(7300, history.ORIGIN_GAP)
+        for at, percent in ((20000, 75), (23600, 70), (27200, 65)):
+            self.addReadingRow(at, percent=percent)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (70, 12.0)])
 
     def testAMouseWithSmallStepsKeepsItsDropFigures(self):
         session = self.stepDischarge((85, 80, 75, 70, 65))

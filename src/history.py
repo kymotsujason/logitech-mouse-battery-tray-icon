@@ -2071,22 +2071,30 @@ def stepRuns(rows):
             since = None
         elif (since is None):
             since = at
-    points = [(index, percent, charging) for index, (at, origin, percent, charging) in enumerate(rows) if origin in READING_ORIGINS and percent is not None]
     runs = []
-    for index, percent, charging in points:
-        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+    marked = False
+    for index, (at, origin, percent, charging) in enumerate(rows):
+        if (origin in MARKER_ORIGINS):
+            marked = True
             continue
-        runs.append({"start": index, "percent": percent, "charging": bool(charging)})
+        if (origin not in READING_ORIGINS or percent is None):
+            continue
+        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+            marked = False
+            continue
+        # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
+        runs.append({"start": index, "percent": percent, "charging": bool(charging), "unseen": marked})
+        marked = False
     for position, run in enumerate(runs):
         before = runs[position - 1] if position > 0 else None
         after = runs[position + 1] if position + 1 < len(runs) else None
         run["end"] = None if after is None else after["start"]
         fall = lambda higher, lower: 0 if higher is None or lower is None or higher["charging"] or lower["charging"] else higher["percent"] - lower["percent"]
-        run["entered"] = fall(before, run) > 0
-        run["left"] = fall(run, after) > 0
+        run["entered"] = fall(before, run) > 0 and not run["unseen"]
+        run["left"] = fall(run, after) > 0 and not after["unseen"]
         run["rose"] = fall(before, run) < 0
         # a step fallen into from a rebound started partway down, so only one fallen into from a step that was itself fallen into measures a whole step
-        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"]
+        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"] and run["entered"] and run["left"]
     return awake, runs
 
 
