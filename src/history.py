@@ -2280,9 +2280,10 @@ def stepRuns(rows, settleFrom=None):
                 lowest = None
             continue
         if (marked and previous is not None and percent - rows[previous][2] >= COARSE_CHARGE_RISE):
-            # a rise this large across a rest was a charge, as the recorder saves one
+            # a rise this large across a rest was a charge, as the recorder saves one, unless it's inside one saved discharge, where the recorder rejoined it as a rebound and the fall back isn't a new low
             settled = at
-            lowest = None
+            if (settleFrom is None):
+                lowest = None
         # a step of 5 nearly always spans a sleep or a night with the computer off, so the same level after either goes on
         if (runs and not cut and battery and not runs[-1]["powered"] and runs[-1]["percent"] == percent):
             if (gapped):

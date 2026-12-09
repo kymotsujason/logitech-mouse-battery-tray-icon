@@ -3366,6 +3366,19 @@ class CoarseEstimateTests(RecorderCase):
         # the drops in the first half hour off the dock are the level settling, however long it sat full before
         self.assertEqual(self.wholeSteps(), [(85, 2.0), (80, 2.0), (75, 2.0)])
 
+    def testAReboundRejoinedIntoTheDischargeKeepsItsLowest(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        for i in range(5):
+            self.event(3600 * i, 60 - 5 * i)
+        # the mouse woke two steps higher after a rest and fell back within the rebound wait, so the recorder rejoined the discharge
+        self.marker(15000, history.ORIGIN_ASLEEP)
+        self.marker(16000, history.ORIGIN_WAKE)
+        for at, percent in ((16001, 50), (16300, 45), (18200, 40), (20000, 35), (21800, 30)):
+            self.event(at, percent)
+        self.assertEqual(len(self.sessions()), 1)
+        # the fall back to 40 goes through levels the discharge had already used, so it isn't a whole step
+        self.assertEqual([percent for percent, minutes in self.wholeSteps()], [55, 50, 45, 35])
+
     def testTimeOnTheDockAtFullIsntBatteryUse(self):
         self.marker(0, history.ORIGIN_WAKE)
         self.event(5, 95, charging=hidpp.CHARGING_CHARGING, power=2)
