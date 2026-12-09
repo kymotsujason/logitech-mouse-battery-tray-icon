@@ -1826,7 +1826,8 @@ def readSummary(db, entry, key, now):
     summary["lastCharge"] = None if lastCharge is None else dict(zip(SESSION_COLUMNS, lastCharge))
     summary["lastError"] = db.execute("select max(at) from readings where mouseId = ? and charging = ?", (mouseId, hidpp.CHARGING_ERROR)).fetchone()[0]
     summary["monthly"] = monthlySummary(db, mouseId)
-    if (summary["drain"]["largeSteps"]):
+    # a mouse that doesn't show its wakes can't tell idle time from use, so its readings give no drain figures, the same as its drops aren't measured
+    if (summary["drain"]["largeSteps"] and summary["wakeSupport"]):
         estimates, stepDrops = largeStepFigures(db, mouseId)
         addDischargeEstimates(summary["monthly"], estimates)
         # each whole step is 5 points on its own, so one in a range is a session's figure there
@@ -1895,11 +1896,17 @@ def awakeSeconds(rows, endAt):
 
 def largeStepFigures(db, mouseId):
     # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake over the points it used, and its wear check from whole steps, the time awake between falling into a step and out of it
+    # a UPower mouse shows its wakes only from the first one seen, and a discharge that began before then counted idle time as use
+    firstWake = db.execute("select at from readings where mouseId = ? and origin = ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE)).fetchone()
+    if (firstWake is None):
+        return {}, []
     rows = db.execute("select at, origin, percent, charging from readings where mouseId = ? order by at, seq", (mouseId,)).fetchall()
     times = [row[0] for row in rows]
     months = {}
     drops = []
     for sessionId, startAt, endAt, startPercent, endPercent in db.execute("select id, startAt, endAt, startPercent, endPercent from sessions where mouseId = ? and kind = ? and startPercent is not null order by id", (mouseId, DISCHARGE)):
+        if (startAt < firstWake[0]):
+            continue
         inside = rows[bisect.bisect_left(times, startAt):len(rows) if endAt is None else bisect.bisect_right(times, endAt)]
         awakeTotals, runs = stepRuns(inside)
         for run in runs:

@@ -2874,9 +2874,11 @@ class SummaryTests(RecorderCase):
         for j in range(history.LARGE_STEP_COUNT):
             self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
 
-    def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60):
+    def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60, woke=True):
         # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, which is 5 hours for the 40 points from 100 to 60
         session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent)
+        if (woke):
+            self.addReadingRow(0, history.ORIGIN_WAKE)
         self.addReadingRow(0, percent=100)
         self.addReadingRow(3600, history.ORIGIN_ASLEEP)
         self.addReadingRow(7200, history.ORIGIN_READ, percent=90)
@@ -2898,9 +2900,11 @@ class SummaryTests(RecorderCase):
         self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
         self.assertEqual(self.monthDrain(), [("2027-01", 7.5)])
 
-    def stepDischarge(self, percents, startAt=0):
+    def stepDischarge(self, percents, startAt=0, woke=True):
         # an awake discharge falling one step of 5 every hour
         session = self.addSession(history.DISCHARGE, startAt, startAt + 3600 * (len(percents) - 1), percents[0], percents[-1])
+        if (woke):
+            self.addReadingRow(startAt, history.ORIGIN_WAKE)
         for hour, percent in enumerate(percents):
             self.addReadingRow(startAt + hour * 3600, percent=percent)
         return session
@@ -2930,6 +2934,29 @@ class SummaryTests(RecorderCase):
             self.addReadingRow(at, percent=percent)
         estimates, drops = history.largeStepFigures(self.database, 1)
         self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (70, 12.0)])
+
+    def testALargeStepsMouseThatDoesntShowItsWakesGetsNoDrainFigures(self):
+        with self.recorder.store.transaction():
+            self.database.execute("update mice set wakeSupport = 0 where id = 1")
+        session = self.awakeDischarge()
+        self.largeSteps(session)
+        self.stepDischarge((85, 80, 75, 70, 65), startAt=40000)
+        summary = self.recorder.summary(KEY)
+        # its readings can't tell idle time from use, so they give no hours of use and no wear figures
+        self.assertEqual([(month["month"], month["drain"]) for month in summary["monthly"]], [("2027-01", None)])
+        self.assertEqual([entry["sessions"] for entry in summary["drain"]["buckets"]], [0, 0, 0, 0, 0, 0])
+
+    def testADischargeFromBeforeTheMouseWasSeenWakingIsntCounted(self):
+        # a UPower mouse shows its wakes only from the first one seen, and before that its idle time read as use
+        session = self.awakeDischarge(woke=False)
+        self.largeSteps(session)
+        self.stepDischarge((85, 80, 75, 70, 65), startAt=40000)
+        summary = self.recorder.summary(KEY)
+        self.assertEqual([(month["month"], month["drain"]) for month in summary["monthly"]], [("2027-01", None)])
+        buckets = {entry["bucket"]: entry["sessions"] for entry in summary["drain"]["buckets"]}
+        self.assertEqual(buckets, {80: 1, 70: 1, 60: 0, 50: 0, 40: 0, 30: 0})
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual(sorted(sessionId for sessionId, percent, minutes in drops), [2, 2, 2])
 
     def testAMouseWithSmallStepsKeepsItsDropFigures(self):
         session = self.stepDischarge((85, 80, 75, 70, 65))

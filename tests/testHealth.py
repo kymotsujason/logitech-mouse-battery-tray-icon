@@ -338,6 +338,16 @@ class FigureTests(unittest.TestCase):
         value["drain"]["largeSteps"] = False
         self.assertIsNone(health.assess(value, reading(40), NOW).timeLeft)
 
+    def testALargeStepsMouseGetsNoTimeLeftWhileTheBoxSaysDrainCantBeMeasured(self):
+        monthly = [{"month": "2026-10", "drain": 30.0, "charge": [], "drained": 0, "sessions": 1}]
+        for changes in ({"wakeSupport": False}, {"wakeSupport": False, "source": history.SOURCE_UPOWER}, {"wakesVisible": False}):
+            with self.subTest(changes=changes):
+                value = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": None, "count": 0}, **changes)
+                result = health.assess(value, reading(40), NOW)
+                # the time left comes from the same figure as the use line, which the message hides
+                self.assertIn(result.lines[0].text, health.CAPABILITY_TEXTS)
+                self.assertIsNone(result.timeLeft)
+
     def testALargeStepsMouseGetsTimeToFullFromItsPastCharges(self):
         value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.2, "count": 4, "power": 1}, chargeProfile=[[1, [[70, 1.0], [80, 3.0]]]])
         # 75 to 79 at a minute a point, then 80 to 99 at 3, the 90s taking the nearest range's figure

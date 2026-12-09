@@ -6,7 +6,7 @@ This file lists the changes in each release of Mouse Battery, newest first.
 
 ### Added
 
-- For a mouse that reports its level in steps of 5%, such as the MX Master 3S, the battery window now works out how long a full charge lasts, the time left, the time to full, and the wear check from whole steps and whole charges, and the health box says these figures are estimates.
+- For a mouse that reports its level in steps of 5%, such as the MX Master 3S, the battery window now works out how long a full charge lasts, the time left, the time to full, and the wear check from whole steps and whole charges, and the health box says these figures are estimates. Its drain figures start once the mouse has been seen falling asleep and waking up, the same as for any other mouse.
 - When an update changes how charges and drops are worked out, the battery service works them out again from the saved readings at its next start, so the history matches the new rules. The history from before is kept beside it as `history.sqlite3.before-rebuild`.
 
 ### Changed

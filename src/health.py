@@ -259,7 +259,7 @@ def healthLines(summary, reading, now):
     # how long the wear check still needs matters less than the figures already measured, so it's the first to go when lines run out
     if (message is not None and not capability):
         lines.append(message)
-    return lines[:3], readyRanges
+    return lines[:3], readyRanges, not capability
 
 
 def symbolFor(line):
@@ -315,7 +315,7 @@ def profileMinutes(summary, power, percent):
     return total
 
 
-def openFigures(summary, reading, now):
+def openFigures(summary, reading, now, drainShown=True):
     opened = summary.get("open")
     if (reading is None or reading.percent is None):
         return (None, None)
@@ -330,8 +330,8 @@ def openFigures(summary, reading, now):
             return (opened["median"] * reading.percent, None)
         if (opened["kind"] == CHARGE and charging and opened["count"] >= TIME_TO_FULL_RISES):
             return (None, opened["median"] * (100 - reading.percent))
-    # a large step mouse rarely gets five whole drops in one discharge, so its time left comes from its estimated hours of use
-    if (largeSteps and (opened is None or opened["kind"] == DISCHARGE) and reading.charging not in hidpp.EXTERNAL_POWER):
+    # a large step mouse rarely gets five whole drops in one discharge, so its time left comes from its estimated hours of use, and it's hidden along with the use line when the box says drain can't be measured
+    if (largeSteps and drainShown and (opened is None or opened["kind"] == DISCHARGE) and reading.charging not in hidpp.EXTERNAL_POWER):
         minutes = useMinutes(summary, now)
         if (minutes is not None):
             return (minutes * reading.percent, None)
@@ -340,8 +340,8 @@ def openFigures(summary, reading, now):
 
 def assess(summary, reading=None, now=None):
     now = time.time() if now is None else now
-    lines, readyRanges = healthLines(summary, reading, now)
-    timeLeft, timeToFull = openFigures(summary, reading, now)
+    lines, readyRanges, drainShown = healthLines(summary, reading, now)
+    timeLeft, timeToFull = openFigures(summary, reading, now, drainShown)
     hours, byPower = monthlySeries(summary)
     drained = sum(month["drained"] for month in summary["monthly"])
     return Health(lines, symbolFor(lines[0] if lines else None), readyRanges, timeLeft, timeToFull, math.floor(drained / 100), lastChargedText(summary), chargingSpeedText(summary), hours, byPower)
