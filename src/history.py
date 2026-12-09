@@ -1962,6 +1962,22 @@ def awakeSeconds(rows, endAt):
     return total
 
 
+def fallAcrossGaps(rows):
+    # the points fallen from the last reading before each gap to the first after it, where a rise across one is a rebound the readings after it fall back through
+    total = 0
+    last = None
+    gapped = False
+    for at, origin, percent, charging in rows:
+        if (origin == ORIGIN_GAP):
+            gapped = True
+        elif (origin in READING_ORIGINS and percent is not None and charging not in CHARGING_CODES):
+            if (gapped and last is not None):
+                total += max(0, last - percent)
+            last = percent
+            gapped = False
+    return total
+
+
 def largeStepFigures(db, mouseId):
     # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake over the points it used, and its wear check from whole steps, the time awake between falling into a step and out of it
     # a UPower mouse shows its wakes only from the first one seen, and a discharge that began before then counted idle time as use
@@ -1987,14 +2003,19 @@ def largeStepFigures(db, mouseId):
             if (not newest):
                 continue
             endAt, endPercent = newest[-1]
-        if (endPercent is None or startPercent - endPercent < ESTIMATE_POINTS):
+        if (endPercent is None):
             continue
-        awake = awakeSeconds([(at, origin, percent) for at, origin, percent, charging in inside], endAt)
+        # the awake time leaves out what nothing watched, so the points used then are left out of what it's divided into, and a marker after the newest reading adds no time
+        watched = [row for row in inside if row[0] <= endAt]
+        used = startPercent - endPercent - fallAcrossGaps(watched)
+        if (used < ESTIMATE_POINTS):
+            continue
+        awake = awakeSeconds([(at, origin, percent) for at, origin, percent, charging in watched], endAt)
         if (awake <= 0):
             continue
         totals = months.setdefault(monthOf(endAt), [0, 0])
         totals[0] += awake
-        totals[1] += startPercent - endPercent
+        totals[1] += used
     return {month: seconds / 60 / used for month, (seconds, used) in months.items()}, drops
 
 

@@ -3078,7 +3078,7 @@ class SummaryTests(RecorderCase):
             self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
 
     def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60, woke=True):
-        # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, which is 5 hours for the 40 points from 100 to 60
+        # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, which is 5 hours for the 30 points watched from 100 to 60, while the 10 from 90 to 80 fell across the gap
         session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent)
         if (woke):
             self.addReadingRow(0, history.ORIGIN_WAKE)
@@ -3097,11 +3097,37 @@ class SummaryTests(RecorderCase):
 
     def testALargeStepsMouseGetsItsUseFromAwakeTime(self):
         self.largeSteps(self.awakeDischarge())
-        self.assertEqual(self.monthDrain(), [("2027-01", 7.5)])
+        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
 
     def testTheOpenDischargeCountsUpToItsNewestReading(self):
         self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
-        self.assertEqual(self.monthDrain(), [("2027-01", 7.5)])
+        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
+
+    def testASleepAfterTheOpenDischargesNewestReadingAddsNoTime(self):
+        self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
+        self.addReadingRow(36000 + 9 * 3600, history.ORIGIN_ASLEEP)
+        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
+
+    def gapDischarge(self, afterGap, last):
+        # watched from 0 to 2 h falling 100 to 80, away, then watched for an hour more
+        session = self.addSession(history.DISCHARGE, 0, 23600, 100, last)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        self.addReadingRow(0, percent=100)
+        self.addReadingRow(7200, percent=80)
+        self.addReadingRow(7200, history.ORIGIN_GAP)
+        self.addReadingRow(20000, percent=afterGap)
+        self.addReadingRow(23600, percent=last)
+        self.largeSteps(session)
+
+    def testTheEstimateLeavesOutPointsUsedAcrossAGap(self):
+        # 3 watched hours over the 30 watched points, while the 30 points lost while away aren't in them
+        self.gapDischarge(50, 40)
+        self.assertEqual(self.monthDrain(), [("2027-01", 6.0)])
+
+    def testPointsUsedAcrossAGapDontCountTowardsAnEstimate(self):
+        # 20 of the 45 points fell while nobody watched, which leaves too few for an estimate
+        self.gapDischarge(60, 55)
+        self.assertEqual(self.monthDrain(), [("2027-01", None)])
 
     def stepDischarge(self, percents, startAt=0, woke=True):
         # an awake discharge falling one step of 5 every hour
