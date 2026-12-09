@@ -54,6 +54,8 @@ COARSE_READINGS = 100
 COARSE_STEP = 5
 # a mouse whose newest drops have all gone from one five to the next reports in steps of 5, while a finer mouse's drops of a point or two can't
 COARSE_DROPS = 4
+# that MX Master 3S held a step across an overnight gap 18 times, each slower than the steps with no gap, which looks like the computer was off and not like use elsewhere, while a step with only seconds watched around a gap can't say how long it took
+COARSE_WATCHED_SECONDS = 60 * 60
 # a coarse mouse's chart reaches this far back for the step it was already in when the range starts
 SMOOTH_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
 MILLIVOLT_STEP = 20
@@ -2171,24 +2173,30 @@ def stepRuns(rows):
             continue
         if (origin not in READING_ORIGINS or percent is None):
             continue
-        # a step of 5 nearly always spans a sleep, so the same level after one goes on, while after a gap the mouse may have been used where nothing watched it, the same as a gap ends a live step
-        if (runs and not gapped and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+        # a step of 5 nearly always spans a sleep or a night with the computer off, so the same level after either goes on
+        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+            if (gapped):
+                runs[-1]["gaps"].append(index)
             marked = False
+            gapped = False
             continue
         gapped = False
         # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
-        runs.append({"start": index, "percent": percent, "charging": bool(charging), "unseen": marked})
+        runs.append({"start": index, "percent": percent, "charging": bool(charging), "unseen": marked, "gaps": []})
         marked = False
     for position, run in enumerate(runs):
         before = runs[position - 1] if position > 0 else None
         after = runs[position + 1] if position + 1 < len(runs) else None
         run["end"] = None if after is None else after["start"]
+        last = len(rows) - 1 if run["end"] is None else run["end"]
+        # the mouse may have been used where nothing watched it, so a step that went on across a gap measures its pace only with an hour of it watched
+        run["watched"] = not run["gaps"] or awake[last] - awake[run["start"]] >= COARSE_WATCHED_SECONDS
         fall = lambda higher, lower: 0 if higher is None or lower is None or higher["charging"] or lower["charging"] else higher["percent"] - lower["percent"]
         run["entered"] = fall(before, run) > 0 and not run["unseen"]
         run["left"] = fall(run, after) > 0 and not after["unseen"]
         run["rose"] = fall(before, run) < 0
         # a step fallen into from a rebound started partway down, so only one fallen into from a step that was itself fallen into measures a whole step
-        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"] and run["entered"] and run["left"]
+        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"] and run["entered"] and run["left"] and run["watched"]
     return awake, runs
 
 
@@ -2208,13 +2216,19 @@ def smoothPercents(rows):
             percent = rows[index][2]
             if (rows[index][1] not in READING_ORIGINS or percent is None):
                 continue
+            entered = run["entered"]
+            left = run["left"]
+            if (not run["watched"]):
+                # too little was watched to draw the step whole, so the part before its first gap falls from the top and the part after its last gap towards the bottom
+                entered = entered and index < run["gaps"][0]
+                left = left and index >= run["gaps"][-1]
             if (run["charging"]):
                 value = percent
-            elif (run["entered"] and run["left"] and awake[run["end"]] > awake[run["start"]]):
+            elif (entered and left and awake[run["end"]] > awake[run["start"]]):
                 value = top - COARSE_STEP * (awake[index] - awake[run["start"]]) / (awake[run["end"]] - awake[run["start"]])
-            elif (run["entered"] and pace is not None):
+            elif (entered and pace is not None):
                 value = max(bottom, top - (awake[index] - awake[run["start"]]) / pace)
-            elif (run["left"] and pace is not None):
+            elif (left and pace is not None):
                 value = min(top, bottom + (awake[run["end"]] - awake[index]) / pace)
             else:
                 value = percent
