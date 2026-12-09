@@ -2434,6 +2434,120 @@ class RebuildTests(RecorderCase):
         sessions = self.rebuiltMatches()
         self.assertEqual([s[0] for s in sessions], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
 
+    def testALinkGapForgetsARiseTheWayARestartDoes(self):
+        # a receiver's link coming back writes the same gap row a restart does, so the fall after it keeps the charge either way
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.marker(9050, history.ORIGIN_GAP)
+        self.event(9100, 43)
+        sessions = self.rebuiltMatches()
+        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+
+    def testALinkGapTellsACoarseMouseTheWayARestartDoes(self):
+        # the newest readings are all in fives by the time the link comes back, so a rise of 5 across it is no charge, as after a restart
+        with mock.patch.object(history, "COARSE_READINGS", 3):
+            # the mouse loads again under the smaller count
+            self.reopen()
+            self.event(0, 57)
+            self.event(1200, 55)
+            self.event(2400, 50)
+            self.event(3600, 45)
+            self.marker(4000, history.ORIGIN_GAP)
+            self.event(4001, 50)
+            sessions = self.rebuiltMatches()
+        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
+
+    def testARestartAfterARejoinedRiseMeasuresTheSameDropsAsTheRebuild(self):
+        self.event(0, 60)
+        self.event(1800, 59)
+        self.marker(2000, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 65)
+        self.event(9100, 62)
+        self.reopen()
+        self.event(9200, 58)
+        self.event(9300, 57)
+        self.event(9400, 56)
+        self.assertIn((history.DISCHARGE, 9400, 57, 56), [(s[0], s[1], s[3], s[4]) for s in self.steps()])
+        self.rebuiltMatches()
+
+    def testDropsTakenWhileWakesWerentSeenStayUnmeasured(self):
+        self.recorder.setWakeSupport(KEY, None)
+        for index in range(6):
+            self.event(1800 * index, 80 - index)
+        self.recorder.setWakeSupport(KEY, True)
+        self.assertEqual([s[6] for s in self.steps()], [0] * 5)
+        self.rebuiltMatches()
+
+    def testAUPowerMousesDropsBeforeItsFirstWakeStayUnmeasured(self):
+        # UPower's watcher turns wake support on at the mouse's first wake, so the drops before it were taken while a sleep could pass unseen
+        def upower(seconds, percent):
+            self.clock.now = START + seconds
+            self.recorder.addReading(OTHER, hidpp.BatteryReading(percent, 0), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + seconds)
+            self.at(seconds + history.WAKE_SET_SECONDS)
+
+        for seconds, percent in ((0, 80), (1800, 79), (3600, 78)):
+            upower(seconds, percent)
+        self.clock.now = START + 4000
+        self.recorder.addMarker(OTHER, history.ORIGIN_WAKE, source=history.SOURCE_UPOWER, at=START + 4000)
+        self.recorder.setWakeSupport(OTHER, True, source=history.SOURCE_UPOWER)
+        for seconds, percent in ((4001, 77), (5800, 76), (7600, 75)):
+            upower(seconds, percent)
+        self.assertEqual([(s[3], s[4], s[6]) for s in self.steps()], [(80, 79, 0), (79, 78, 0), (78, 77, 0), (77, 76, 0), (76, 75, 1)])
+        self.rebuiltMatches()
+
+    def testARiseTakenWhileWakesWerentSeenStaysOutOfTheCharges(self):
+        self.recorder.setWakeSupport(KEY, None)
+        self.event(0, 40)
+        self.event(600, 42)
+        self.recorder.setWakeSupport(KEY, True)
+        sessions = self.rebuiltMatches()
+        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
+        self.assertIn("the live rules went by", self.errors.getvalue())
+
+    def testAChargeSavedBeforeTheClockWasSetBackKeepsItsOpenCharge(self):
+        self.clock.jump(7200)
+        self.event(7200, 50, charging=1, power=1)
+        self.event(7800, 50, charging=0, power=0)
+        self.reopen()
+        self.clock.jump(-7800)
+        self.event(600, 50, charging=1, power=2)
+        with self.db() as db:
+            self.assertEqual(db.execute("select kind from sessions where endAt is null").fetchall(), [(history.CHARGE,)])
+        self.rebuiltMatches()
+
+    def testAReadingSavedBeforeTheClockWasSetBackDoesntBecomeTheLastOne(self):
+        # the rows sorted by date end on the reading from the boot whose clock was ahead, while the open discharge goes on from the one that came in last
+        self.clock.jump(7200)
+        self.event(7200, 50)
+        self.reopen()
+        self.clock.jump(-7200)
+        self.event(600, 41)
+        self.reopen()
+        self.event(1200, 46)
+        self.assertEqual(self.tracks()[0][3:6], (1200, history.ORIGIN_EVENT, 46))
+        self.rebuiltMatches()
+
+    def testOnlyTheMouseTheRebuildCantRepeatKeepsItsOldHistory(self):
+        self.record()
+        self.oldRules()
+        self.recorder.setWakeSupport(OTHER, None)
+        self.event(20000, 40, key=OTHER)
+        self.event(20600, 42, key=OTHER)
+        self.recorder.setWakeSupport(OTHER, True)
+        with self.db() as db:
+            other = db.execute("select id from mice where key = ?", (OTHER,)).fetchone()[0]
+            before = db.execute("select kind, startAt, endAt, startPercent from sessions where mouseId = ? order by id", (other,)).fetchall()
+            db.execute("delete from rules")
+        self.reopen()
+        with self.db() as db:
+            self.assertEqual(db.execute("select kind, startAt, endAt, startPercent from sessions where mouseId = ? order by id", (other,)).fetchall(), before)
+            # the first mouse still loses the charge across its rest that the current rules don't save
+            self.assertEqual(db.execute("select count(*) from sessions where mouseId = 1 and kind = 1 and readingCount = 0").fetchone()[0], 0)
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
     def testAnOldHistoryLosesTheChargeTheCurrentRulesDontSave(self):
         self.record()
         sessions = self.sessions()

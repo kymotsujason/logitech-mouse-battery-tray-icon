@@ -413,10 +413,12 @@ class Store:
         # a transaction of its own after the catch up, so a rebuild that fails only waits for the next start, while the history opens and keeps saving
         if (not self.backUp()):
             return
+        kept = 0
         try:
             with self.transaction():
                 for mouseId, wakeSupport, reportsItselfSince in self.db.execute("select id, wakeSupport, reportsItselfSince from mice").fetchall():
-                    rebuildMouse(self.db, mouseId, wakeSupport, reportsItselfSince)
+                    if (not rebuildMouse(self.db, mouseId, wakeSupport, reportsItselfSince)):
+                        kept += 1
                 self.db.execute("insert or replace into rules (id, version) values (0, ?)", (RULES_VERSION,))
         except sqlite3.Error as error:
             if (isCorruption(error)):
@@ -427,7 +429,10 @@ class Store:
             self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the next start")
             return
         self.rebuilds += 1
-        self.say("The history's charges and drops were worked out again under this version's rules, and the history before that was kept as " + REBUILD_BACKUP)
+        if (kept):
+            self.say("The history's charges and drops were worked out again under this version's rules, except for " + str(kept) + (" mouse" if kept == 1 else " mice") + " whose saved readings don't show everything the live rules went by, which " + ("was" if kept == 1 else "were") + " left as it was, and the history before that was kept as " + REBUILD_BACKUP)
+        else:
+            self.say("The history's charges and drops were worked out again under this version's rules, and the history before that was kept as " + REBUILD_BACKUP)
 
     def recover(self, now):
         # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file
@@ -575,28 +580,47 @@ class RebuildWriter(DbWriter):
 
 
 def rebuildMouse(db, mouseId, wakeSupport, reportsItselfSince):
+    # the live rules also went by what the readings don't keep, such as whether wakes could be seen and the order rows came in after a clock was set back, so the rows saved live limit what a replay may change
+    charges = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ?", (mouseId, CHARGE)).fetchall())
+    # the only charges the current rules drop are ones saved across a rest, which hold no readings of their own
+    acrossRests = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ? and inferred = 1 and readingCount = 0", (mouseId, CHARGE)).fetchall())
+    openKind = openSessionKind(db, mouseId)
+    saved = savedTrack(db, mouseId)
+    measured = set(db.execute("select at, fromPercent, toPercent from steps where mouseId = ? and kind = ? and unbroken = 1", (mouseId, DISCHARGE)).fetchall())
+    db.execute("savepoint rebuildMouse")
     for table in ("steps", "sessions", "tracks"):
         db.execute("delete from " + table + " where mouseId = ?", (mouseId,))
     writer = RebuildWriter(db, mouseId)
     track = Track(bool(wakeSupport), reportsItselfSince)
     newest = None
-    percents = deque(maxlen=COARSE_READINGS)
     # a cursor of its own, so a long history streams through instead of sitting in memory
     for found in db.execute("select at, origin, percent, level, charging, power, millivolts from readings where mouseId = ? order by at, seq", (mouseId,)):
         row = Row(*found)
-        if (row.origin == ORIGIN_GAP):
-            # a gap is where a live run loaded the mouse, which forgets a rise still waiting to turn out a rebound and tells a coarse mouse from its newest readings
-            track.rebound = None
-            track.coarse = all(percent % COARSE_STEP == 0 for percent in percents)
         if (row.origin in MARKER_ORIGINS):
             track.applyMarker(row, writer)
         else:
             track.applyReading(row, writer)
-            if (row.percent is not None):
-                percents.append(row.percent)
         newest = row
     if (newest is not None):
         writer.saveTrack(track, newest)
+    rebuilt = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ?", (mouseId, CHARGE)).fetchall())
+    # a charge the live rules didn't save, or one with readings that they did, an open session of another kind, or a last reading other than the one that came in last, means the replay didn't see what they saw, so the mouse keeps the rows it had
+    lastDiffers = saved is not None and track.last != Row(*(saved[name] for name in ("at", "origin", "percent", "level", "charging", "power", "millivolts")))
+    if (rebuilt - charges or (charges - rebuilt) - acrossRests or openSessionKind(db, mouseId) != openKind or lastDiffers):
+        db.execute("rollback to rebuildMouse")
+        db.execute("release rebuildMouse")
+        return False
+    # a drop is measured only while wakes can be seen, which the readings don't say, so one the live rules didn't measure stays unmeasured
+    for at, fromPercent, toPercent in db.execute("select at, fromPercent, toPercent from steps where mouseId = ? and kind = ? and unbroken = 1", (mouseId, DISCHARGE)).fetchall():
+        if ((at, fromPercent, toPercent) not in measured):
+            db.execute("update steps set unbroken = 0 where mouseId = ? and kind = ? and at = ? and fromPercent = ? and toPercent = ?", (mouseId, DISCHARGE, at, fromPercent, toPercent))
+    db.execute("release rebuildMouse")
+    return True
+
+
+def openSessionKind(db, mouseId):
+    found = db.execute("select kind from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
+    return None if found is None else found[0]
 
 
 class NullWriter:
@@ -717,7 +741,8 @@ class Track:
         self.step = None
         self.rises = 0
         self.lastPower = None
-        # no reading off a multiple of 5 yet, so the mouse may report in steps of 5
+        # the newest saved percents, all in fives while the mouse may report in steps of 5, which a load fills from the readings the same way, so a restart doesn't change what counts as coarse
+        self.percents = deque(maxlen=COARSE_READINGS)
         self.coarse = True
         # a rise across a rest saved as a charge that can still turn out to be a rebound
         self.rebound = None
@@ -729,6 +754,7 @@ class Track:
             twin.session.powers = Counter(self.session.powers)
         if (self.step is not None):
             twin.step = copy.copy(self.step)
+        twin.percents = copy.copy(self.percents)
         if (self.rebound is not None):
             twin.rebound = copy.copy(self.rebound)
             twin.rebound.ended = copy.copy(self.rebound.ended)
@@ -764,6 +790,11 @@ class Track:
         # a gap ends the step in progress without saving it, while a wake or a sleep leaves it to be saved as not whole
         if (row.origin == ORIGIN_GAP):
             self.step = None
+            # a gap row doesn't say whether the service restarted or a link came back, and a restart's load can't find a rise still waiting or a rebound's settle wait, so every gap forgets them
+            self.rebound = None
+            if (self.session is not None):
+                self.session.settleAt = None
+                self.session.settleElapsed = None
         elif (self.step is not None):
             self.step.broken = True
         self.rises = 0
@@ -781,8 +812,9 @@ class Track:
         writer.insertReading(row)
         previous = self.last
         boundary = self.boundary
-        if (row.percent is not None and row.percent % 5 != 0):
-            self.coarse = False
+        if (row.percent is not None):
+            self.percents.append(row.percent)
+            self.coarse = all(percent % COARSE_STEP == 0 for percent in self.percents)
         self.updateReportsItself(row, previous, writer)
         self.checkRebound(row, writer)
         session = self.session
@@ -1544,7 +1576,8 @@ class Recorder(QObject):
                 track.lastPower = None if power is None else power[0]
             track.session = self.loadOpenSession(db, entry.mouseId, saved, int(self.clock()), self.bootNow())
             # the newest readings are enough to tell, and reading them all would scan a coarse mouse's whole history at every load
-            track.coarse = all(percent % COARSE_STEP == 0 for percent in newestPercents(db, entry.mouseId))
+            track.percents.extend(reversed(newestPercents(db, entry.mouseId)))
+            track.coarse = all(percent % COARSE_STEP == 0 for percent in track.percents)
             # a step during this run moves only rows it saves, so nothing older than the newest date saved before it
             entry.runSince = None
             entry.runAfter = db.execute("select max(at) from readings where mouseId = ?", (entry.mouseId,)).fetchone()[0]
