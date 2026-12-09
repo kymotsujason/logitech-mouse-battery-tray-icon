@@ -3098,6 +3098,22 @@ class RebuildTests(RecorderCase):
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
         self.assertEqual([s[0] for s in live], [history.DISCHARGE])
 
+    def testAFallBackExactlyAtTheDeadlineIsTakenOut(self):
+        # the drops' lengths come back from minutes per point, which can add up to a hair over 30 minutes for a fall that took exactly that
+        deadline = 9001 + history.REBOUND_SECONDS
+
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 53)
+            self.event(9001 + 785, 50)
+            self.event(deadline, 47)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+
     def testAStepOfFiveOnAMouseOnceOffFivesStaysACharge(self):
         # a reading off the steps of 5 anywhere in the history means the dates would have to say whether the live rules saw the mouse as coarse at the rise
         with self.underOldRules():

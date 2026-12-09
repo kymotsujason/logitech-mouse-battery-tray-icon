@@ -46,6 +46,7 @@ CLOCK_STEP_SECONDS = 2
 WAKE_SET_SECONDS = 2
 # a friend's PRO X Wireless woke 5 to 8 points higher after a rest and lost half of it within 6 minutes after 9 of 10 rests, while their MX Master 3S did within 22 minutes on 6 of 8 (2026-12-08), so a rise across a rest that falls back this soon was the battery recovering, not a charge
 REBOUND_SECONDS = 30 * 60
+REBOUND_ROUNDING = 1e-6
 CHARGE_RISE = 5
 # that MX Master 3S reports in steps of 5 and often woke a step higher, so a mouse whose readings have all been in fives needs two steps
 COARSE_CHARGE_RISE = 10
@@ -721,7 +722,8 @@ def fallsBack(charge, drops, charging, gaps, gapDates):
         if (fromPercent != percent or abs(dropAt - length - at) > 1):
             return False
         seconds += length
-        if (seconds > REBOUND_SECONDS):
+        # a length comes back from minutes per point, which can add up to a hair over the wait for a fall that took exactly that long
+        if (seconds > REBOUND_SECONDS + REBOUND_ROUNDING):
             return False
         if (charge.endPercent - toPercent >= (rise + 1) // 2):
             # a charging code ends the wait live, and a charging code or a gap dated in that time, even one another session saved, can only keep the charge
