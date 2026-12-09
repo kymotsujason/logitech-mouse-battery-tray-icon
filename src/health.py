@@ -333,12 +333,12 @@ def openFigures(summary, reading, now, drainShown=True):
             return (None, profiled)
     if (opened is not None and opened["median"] is not None):
         # a time left next to a message saying drain can't be measured would contradict it, the same as the use line
-        if (opened["kind"] == DISCHARGE and drainShown and reading.charging not in hidpp.EXTERNAL_POWER and opened["count"] >= TIME_LEFT_DROPS):
+        if (opened["kind"] == DISCHARGE and drainShown and history.onBattery(reading.charging, reading.power) and opened["count"] >= TIME_LEFT_DROPS):
             return (opened["median"] * reading.percent, None)
         if (opened["kind"] == CHARGE and charging and opened["count"] >= TIME_TO_FULL_RISES):
             return (None, opened["median"] * (100 - reading.percent))
     # a large step mouse rarely gets five whole drops in one discharge, so its time left comes from its estimated hours of use, and it's hidden along with the use line when the box says drain can't be measured
-    if (largeSteps and drainShown and (opened is None or opened["kind"] == DISCHARGE) and reading.charging not in hidpp.EXTERNAL_POWER):
+    if (largeSteps and drainShown and (opened is None or opened["kind"] == DISCHARGE) and history.onBattery(reading.charging, reading.power)):
         minutes = useMinutes(summary, now)
         if (minutes is not None):
             return (minutes * reading.percent, None)

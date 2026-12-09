@@ -367,6 +367,20 @@ class FigureTests(unittest.TestCase):
                 value["open"] = {"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.4, "count": 3}
                 self.assertEqual(health.assess(value, reading(45, hidpp.CHARGING_CHARGING), NOW).timeToFull, 22.0)
 
+    def testTimeLeftNeedsADischargingReadingWithNoPowerByte(self):
+        monthly = [{"month": "2026-10", "drain": 30.0, "charge": [], "drained": 0, "sessions": 1}]
+        readings = [
+            (hidpp.BatteryReading(40, hidpp.CHARGING_DISCHARGING, power=2), False),
+            (hidpp.BatteryReading(40, hidpp.CHARGING_ERROR, power=0), False),
+            (hidpp.BatteryReading(40, hidpp.CHARGING_DISCHARGING, power=0), True),
+        ]
+        for current, shown in readings:
+            with self.subTest(charging=current.charging, power=current.power):
+                median = summary(open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": 12.0, "count": 5})
+                self.assertEqual(health.assess(median, current, NOW).timeLeft is not None, shown)
+                large = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": None, "count": 0})
+                self.assertEqual(health.assess(large, current, NOW).timeLeft is not None, shown)
+
     def testALargeStepsMouseGetsTimeToFullFromItsPastCharges(self):
         value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.2, "count": 4, "power": 1}, chargeProfile=[[1, [[70, 1.0], [80, 3.0]]]])
         # 75 to 79 at a minute a point, then 80 to 99 at 3, the 90s taking the nearest range's figure
