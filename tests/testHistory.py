@@ -3570,9 +3570,12 @@ class SummaryTests(RecorderCase):
 
     def testAMeasuredMonthKeepsItsFigure(self):
         session = self.awakeDischarge()
-        self.largeSteps(session)
         for j in range(history.MONTH_DRAIN_STEPS):
             self.addStep(session, history.DISCHARGE, 100 + j, 30.0, 75 - j, 74 - j)
+        # the steps of 5 come after the measured drops, so the mouse still reads as one in large steps and its month has an estimate of its own
+        self.largeSteps(session, at=200)
+        self.assertEqual(history.largeStepFigures(self.database, 1)[0], {"2027-01": 8.0})
+        self.assertTrue(self.recorder.summary(KEY)["drain"]["largeSteps"])
         self.assertEqual(self.monthDrain(), [("2027-01", 30.0)])
 
     def testAMouseInFivePointStepsDrawsASmoothLine(self):
