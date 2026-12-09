@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2643,6 +2644,63 @@ class RebuildTests(RecorderCase):
         self.assertIsNone(self.rulesVersion())
         self.assertIn("disk full", self.errors.getvalue())
         self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def reopenUnserializable(self, error):
+        connect = sqlite3.connect
+
+        class Unserializable:
+            def __init__(self, *args, **kwargs):
+                self.real = connect(*args, **kwargs)
+
+            def execute(self, *args):
+                return self.real.execute(*args)
+
+            def serialize(self):
+                raise error
+
+            def close(self):
+                self.real.close()
+        with mock.patch.object(sqlite3, "connect", Unserializable):
+            self.reopen()
+
+    def testACopyTheDatabaseCantMakePutsTheRebuildOffAndKeepsItOpen(self):
+        # SQLite answers a serialize it can't allocate with this error, and the history it couldn't copy still opens and saves
+        self.record()
+        self.oldRules()
+        before = self.sessions()
+        self.reopenUnserializable(sqlite3.OperationalError("unable to serialize 'main'"))
+        self.assertEqual(self.sessions(), before)
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("unable to serialize 'main'), so that waits until the history opens again", self.errors.getvalue())
+        self.event(17400, 97)
+        self.assertEqual(self.rows()[-1][2], 97)
+
+    def testACopyThatRunsOutOfMemoryNamesTheError(self):
+        self.record()
+        self.oldRules()
+        self.reopenUnserializable(MemoryError())
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("(MemoryError)", self.errors.getvalue())
+
+    def testTheBackupsNameReachesTheDiskBeforeTheRebuild(self):
+        self.record()
+        self.oldRules()
+        events = []
+        fsync = os.fsync
+        replace = os.replace
+
+        def syncing(fd):
+            events.append(("fsync", stat.S_ISDIR(os.fstat(fd).st_mode)))
+            fsync(fd)
+
+        def moving(source, target):
+            events.append(("replace", os.path.basename(target)))
+            replace(source, target)
+        with mock.patch.object(os, "fsync", syncing), mock.patch.object(os, "replace", moving):
+            self.reopen()
+        moved = events.index(("replace", history.REBUILD_BACKUP))
+        self.assertIn(("fsync", True), events[moved:])
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
 
     def testABackupThatFailsToMoveIntoPlaceLeavesNoPartialCopy(self):

@@ -388,8 +388,10 @@ class Store:
     def backUp(self):
         try:
             self.writeBackup(self.db.serialize())
-        except (OSError, MemoryError) as error:
-            self.say("Couldn't keep a copy of the history before working out its charges again (" + str(error) + "), so that waits until the next start")
+        except (OSError, MemoryError, sqlite3.Error) as error:
+            if (isCorruption(error)):
+                raise
+            self.say("Couldn't keep a copy of the history before working out its charges again (" + describe(error) + "), so that waits until the history opens again")
             return False
         return True
 
@@ -402,6 +404,12 @@ class Store:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(partial, os.path.join(self.folder, REBUILD_BACKUP))
+            # the new name is only on the disk once the folder is, and a power loss mustn't keep the rebuild's commit without it
+            folder = os.open(self.folder, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
         except OSError:
             try:
                 os.remove(partial)
@@ -410,7 +418,7 @@ class Store:
             raise
 
     def rebuild(self):
-        # a transaction of its own after the catch up, so a rebuild that fails only waits for the next start, while the history opens and keeps saving
+        # a transaction of its own after the catch up, so a rebuild that fails only waits until the history opens again, while it opens and keeps saving
         if (not self.backUp()):
             return
         kept = 0
@@ -423,10 +431,10 @@ class Store:
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 raise
-            self.say("Couldn't save the history's charges worked out again (" + describe(error) + "), so it's left as it was until the next start")
+            self.say("Couldn't save the history's charges worked out again (" + describe(error) + "), so it's left as it was until the history opens again")
             return
         except Exception as error:
-            self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the next start")
+            self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the history opens again")
             return
         self.rebuilds += 1
         if (kept):
