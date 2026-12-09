@@ -1113,6 +1113,9 @@ class Track:
             session.startPercent = row.percent
         writer.updateSession(session)
         if (row.percent is None):
+            # a dock seen only on a reading with no percent still means the step in progress wasn't all on battery
+            if (self.step is not None):
+                self.step.seePower(row.power)
             return
         step = self.step
         if (step is None):

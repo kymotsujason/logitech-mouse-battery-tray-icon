@@ -895,6 +895,13 @@ class StepTests(RecorderCase):
         self.event(3600, 48, power=2)
         self.assertEqual([s[6] for s in self.steps()], [0, 0])
 
+    def testAPowerSeenWithNoPercentReachesTheStep(self):
+        self.drops((0, 80), (1800, 79))
+        self.event(2700, None, power=2, level="good")
+        self.event(3600, 78)
+        # the mouse was on a dock partway through the 79, so that drop isn't whole
+        self.assertEqual([(s[3], s[4], s[5], s[6]) for s in self.steps()], [(80, 79, 0, 0), (79, 78, 2, 0)])
+
     def testAMouseWithoutWakeSupportHasNoUnbrokenDrops(self):
         self.recorder.setWakeSupport(KEY, False)
         self.drops((0, 80), (1800, 79), (3600, 78))
