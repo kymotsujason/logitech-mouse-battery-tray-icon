@@ -3472,6 +3472,18 @@ class SmoothTests(unittest.TestCase):
         awake, runs = history.stepRuns(rows)
         self.assertEqual([(run["percent"], run["single"]) for run in runs], [(90, False), (85, False), (85, False), (80, False)])
 
+    def testACodedReadingIsOnPowerForBothReaders(self):
+        rows = [(0, history.ORIGIN_EVENT, 85, 0, 0), (3600, history.ORIGIN_EVENT, 80, hidpp.CHARGING_ERROR, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0), (10800, history.ORIGIN_EVENT, 75, 0, 0)]
+        # a charging error doesn't say the mouse was on battery, so the estimate and the steps both leave out the time next to it
+        self.assertEqual(history.dischargeUse(rows, 85), (3600, 5))
+        awake, runs = history.stepRuns(rows)
+        self.assertEqual([(run["percent"], run["powered"]) for run in runs], [(85, False), (80, True), (80, False), (75, False)])
+
+    def testAStretchOnPowerKeepsItsOwnLevels(self):
+        rows = [(0, history.ORIGIN_EVENT, 95, 0, 0), (3600, history.ORIGIN_EVENT, 90, 0, 0), (7200, history.ORIGIN_EVENT, 85, 0, 0), (10800, history.ORIGIN_EVENT, 80, 0, 1), (14400, history.ORIGIN_EVENT, 75, 0, 1)]
+        # a power byte with no charging code is still external power, so the 80 and 75 aren't drawn falling through their steps
+        self.assertEqual(history.smoothPercents(rows), [97.5, 92.5, 87.5, 80, 75])
+
     def testTheLineStaysBetweenEmptyAndFull(self):
         rows = [(0, history.ORIGIN_EVENT, 100, 0, 0), (3600, history.ORIGIN_EVENT, 95, 0, 0), (7200, history.ORIGIN_EVENT, 90, 0, 0)]
         self.assertEqual(history.smoothPercents(rows)[0], 100)

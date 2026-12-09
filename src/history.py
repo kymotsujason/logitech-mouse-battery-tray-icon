@@ -2023,7 +2023,8 @@ def monthlySummary(db, mouseId):
 
 
 def onBattery(charging, power):
-    return charging not in hidpp.EXTERNAL_POWER and not power
+    # a charging error, a pending charge, or an unknown state doesn't say the mouse was off power, so only a reading that says discharging with no power byte counts as use
+    return charging == hidpp.CHARGING_DISCHARGING and not power
 
 
 def dischargeUse(rows, startPercent):
@@ -2279,13 +2280,13 @@ def stepRuns(rows, settleFrom=None):
             settled = at
             lowest = None
         # a step of 5 nearly always spans a sleep or a night with the computer off, so the same level after either goes on
-        if (runs and not cut and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+        if (runs and not cut and battery and not runs[-1]["powered"] and runs[-1]["percent"] == percent):
             if (gapped):
                 runs[-1]["gaps"].append(index)
         else:
             # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
             # the measured drops also need a new low, half an hour settled, and no external power, so a rebound's fall back or a level settling after a charge isn't a whole step
-            runs.append({"start": index, "previous": previous, "percent": percent, "charging": bool(charging), "unseen": marked, "gaps": [], "newLow": lowest is None or percent < lowest, "settled": settled is None or at - settled >= DISCHARGE_MEASURE_SECONDS})
+            runs.append({"start": index, "previous": previous, "percent": percent, "powered": not battery, "unseen": marked, "gaps": [], "newLow": lowest is None or percent < lowest, "settled": settled is None or at - settled >= DISCHARGE_MEASURE_SECONDS})
         marked = False
         gapped = False
         cut = False
@@ -2301,7 +2302,7 @@ def stepRuns(rows, settleFrom=None):
         last = len(rows) - 1 if run["end"] is None else run["end"]
         # the mouse may have been used where nothing watched it, so a step that went on across a gap measures its pace only with an hour of it watched
         run["watched"] = not run["gaps"] or awake[last] - awake[run["start"]] >= COARSE_WATCHED_SECONDS
-        fall = lambda higher, lower: 0 if higher is None or lower is None or higher["charging"] or lower["charging"] else higher["percent"] - lower["percent"]
+        fall = lambda higher, lower: 0 if higher is None or lower is None or higher["powered"] or lower["powered"] else higher["percent"] - lower["percent"]
         run["entered"] = fall(before, run) > 0 and not run["unseen"]
         run["left"] = fall(run, after) > 0 and not after["unseen"]
         run["rose"] = fall(before, run) < 0
@@ -2334,7 +2335,7 @@ def smoothPercents(rows):
                 # too little was watched to draw the step whole, so the part before its first gap falls from the top and the part after its last gap towards the bottom
                 entered = entered and index < run["gaps"][0]
                 left = left and index >= run["gaps"][-1]
-            if (run["charging"]):
+            if (run["powered"]):
                 value = percent
             elif (entered and left and awake[run["end"]] > awake[run["start"]]):
                 value = top - COARSE_STEP * (awake[index] - awake[run["start"]]) / (awake[run["end"]] - awake[run["start"]])
