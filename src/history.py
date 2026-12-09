@@ -849,14 +849,9 @@ class Track:
     def applyMarker(self, row, writer):
         writer.insertReading(row)
         self.boundary = True
-        # a gap ends the step in progress without saving it, while a wake or a sleep leaves it to be saved as not whole
+        # a gap ends the step in progress without saving it, while a wake or a sleep leaves it to be saved as not whole, and a rise still waiting to turn out a rebound or a rebound's settle wait lasts through it, since a receiver's link coming back writes one with the battery event of the same wake before it, and only a load starts without them
         if (row.origin == ORIGIN_GAP):
             self.step = None
-            # a gap row doesn't say whether the service restarted or a link came back, and a restart's load can't find a rise still waiting or a rebound's settle wait, so every gap forgets them
-            self.rebound = None
-            if (self.session is not None):
-                self.session.settleAt = None
-                self.session.settleElapsed = None
         elif (self.step is not None):
             self.step.broken = True
         self.rises = 0

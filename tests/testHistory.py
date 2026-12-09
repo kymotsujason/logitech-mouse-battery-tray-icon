@@ -727,7 +727,7 @@ class SessionTests(RecorderCase):
         self.event(9001 + history.REBOUND_SECONDS + 1, 44)
         self.assertEqual([(s[0], s[3], s[4], s[9]) for s in self.sessions()], [(0, 41, 41, 0), (1, 41, 47, 1), (0, 47, None, 0)])
 
-    def testAReboundSurvivesARestart(self):
+    def testARejoinedRiseStaysOneDischargeAfterARestart(self):
         self.event(0, 41)
         self.rest(600, 9000)
         self.event(9001, 47)
@@ -737,6 +737,31 @@ class SessionTests(RecorderCase):
         self.recorder.setWakeSupport(KEY, True)
         self.event(9700, 43)
         self.assertEqual([(s[0], s[3], s[6]) for s in self.sessions()], [(0, 41, 4)])
+
+    def testALinkComingBackKeepsARiseWaitingToTurnOutARebound(self):
+        # a link up writes its wake, the battery event of the same wake, and then the gap row, as a friend's MX Master 3S did after 17 rests (2026-12-08)
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.clock.now = START + 9001
+        self.recorder.addReading(KEY, battery(47, 0, 0), history.ORIGIN_EVENT, at=START + 9001)
+        self.marker(9001, history.ORIGIN_GAP)
+        self.assertEqual([r[1] for r in self.rows()][-3:], [history.ORIGIN_WAKE, history.ORIGIN_EVENT, history.ORIGIN_GAP])
+        self.event(9100, 43)
+        self.assertEqual([(s[0], s[3], s[6]) for s in self.sessions()], [(0, 41, 3)])
+
+    def testALinkComingBackKeepsARejoinedRisesSettleWait(self):
+        self.event(0, 60)
+        self.event(1800, 59)
+        self.rest(2000, 9000)
+        self.event(9001, 65)
+        self.event(9100, 62)
+        self.marker(9150, history.ORIGIN_WAKE)
+        self.marker(9150, history.ORIGIN_GAP)
+        self.event(9200, 58)
+        self.event(9300, 57)
+        self.event(9400, 56)
+        # the drop from 57 started within DISCHARGE_MEASURE_SECONDS of the rise, while the level could still be settling
+        self.assertIn((9400, 57, 56, 0), [(s[1], s[3], s[4], s[6]) for s in self.steps()])
 
     def testAMouseWithFivePointStepsNeedsTwoStepsAcrossARest(self):
         # a friend's MX Master 3S reports in steps of 5, and woke a step higher after most rests (2026-10-14)
@@ -2475,21 +2500,20 @@ class RebuildTests(RecorderCase):
         self.reopen()
         self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
 
-    def testTheRebuildTakesOutARiseThatFellBackAcrossALinkGap(self):
+    def testALinkComingBackKeepsARiseWaitingLiveAndInTheRebuild(self):
+        # a link up writes its wake, the battery event of the same wake, and then the gap row
         def script():
             self.event(0, 41)
             self.marker(600, history.ORIGIN_ASLEEP)
             self.marker(9000, history.ORIGIN_WAKE)
-            self.event(9001, 47)
-            self.marker(9002, history.ORIGIN_GAP)
+            self.clock.now = START + 9001
+            self.recorder.addReading(KEY, battery(47, 0, 0), history.ORIGIN_EVENT, at=START + 9001)
+            self.marker(9001, history.ORIGIN_GAP)
             self.event(9100, 43)
 
-        with self.underOldRules():
-            script()
-        with self.db() as db:
-            db.execute("delete from rules")
-        self.reopen()
-        self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([(s[0], s[1], s[2]) for s in live], [(history.DISCHARGE, 0, None)])
 
     def testALinkGapTellsACoarseMouseTheWayARestartDoes(self):
         # the newest readings are all in fives by the time the link comes back, so a rise of 5 across it is no charge, as after a restart
