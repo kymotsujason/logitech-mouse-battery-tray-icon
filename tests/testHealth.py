@@ -213,6 +213,14 @@ class LineTests(unittest.TestCase):
         value = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (24.0, 24.0, 24.0)), "largeSteps": True})
         self.assertEqual(self.lines(value)[0][0][0], health.DRAIN)
 
+    def testALargeStepsMouseWithAReadyWearCheckStillSaysItsFiguresAreEstimates(self):
+        good = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (30.0, 30.0, 30.0)), "largeSteps": True})
+        self.assertEqual(self.lines(good)[0], [(health.GOOD, health.LARGE_STEPS_LEAD + health.GOOD_TEXT)])
+        worn = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (24.0, 24.0, 24.0)), "largeSteps": True})
+        kind, text = self.lines(worn)[0][0]
+        self.assertEqual(kind, health.DRAIN)
+        self.assertTrue(text.startswith(health.LARGE_STEPS_LEAD + "A charge lasts about 20% less"))
+
     def testTheCapabilityMessagesComeInTheirOrder(self):
         rough = hidpp.BatteryReading(None, 0, level="good")
         voltage = hidpp.BatteryReading(None, 0, millivolts=3850)

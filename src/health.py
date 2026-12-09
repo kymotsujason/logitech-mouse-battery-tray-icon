@@ -246,6 +246,12 @@ def healthLines(summary, reading, now):
     message = None
     if (drainStage is None or drainStage[1]):
         message = drainMessage(summary, reading, use is not None)
+    # the learning lines carry the estimate wording themselves, so a ready check has to say it on its own verdict
+    if (message is None and summary["drain"].get("largeSteps")):
+        for index, line in enumerate(lines):
+            if (line.kind != ALERT):
+                lines[index] = Line(line.kind, LARGE_STEPS_LEAD + line.text)
+                break
     capability = message is not None and message.text in CAPABILITY_TEXTS
     # a capability message explains the figures that are missing, so it comes before the ones that are there
     if (capability):
