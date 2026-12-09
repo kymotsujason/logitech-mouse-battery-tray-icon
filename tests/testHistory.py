@@ -3379,6 +3379,40 @@ class CoarseEstimateTests(RecorderCase):
         # the fall back to 40 goes through levels the discharge had already used, so it isn't a whole step
         self.assertEqual([percent for percent, minutes in self.wholeSteps()], [55, 50, 45, 35])
 
+    def testAChargeInTheSecondOfTheLastReadingKeepsTheDischarge(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        for i in range(7):
+            self.event(2 + 3600 * i, 100 - 5 * i)
+        before = history.largeStepFigures(self.recorder.store.db, 1)
+        self.assertEqual(before[0], {"2027-01": 12.0})
+        # the mouse went on the cable in the same second as its last reading on battery
+        self.event(21602, 70, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.assertEqual(self.sessions()[0][2], 21602)
+        self.assertEqual(history.largeStepFigures(self.recorder.store.db, 1), before)
+
+    def testADischargeAfterAChargeAcrossARestKeepsItsWholeSteps(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        for i in range(7):
+            self.event(3600 * i, 70 - 5 * i)
+        self.marker(22000, history.ORIGIN_ASLEEP)
+        self.marker(60000, history.ORIGIN_WAKE)
+        for i in range(8):
+            self.event(60001 + 3600 * i, 80 - 5 * i)
+        # the charge saved across the rest ends in the second the next discharge starts, but it owns none of that second's readings
+        self.assertEqual([(kind, start, end, count) for kind, start, end, startPercent, endPercent, power, count, *rest in self.sessions()], [(history.DISCHARGE, 0, 21600, 7), (history.CHARGE, 21600, 60001, 0), (history.DISCHARGE, 60001, None, 8)])
+        self.assertEqual(sorted({session for session, percent, minutes in history.largeStepFigures(self.recorder.store.db, 1)[1]}), [1, 3])
+
+    def testADischargeFromTheSecondTheChargeEndedKeepsItsEstimate(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        self.event(10, 90, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.event(100, 95, charging=hidpp.CHARGING_CHARGING, power=2)
+        # the full reading that starts the discharge came in the same second as the charge's last
+        self.event(100, 100, charging=hidpp.CHARGING_FULL, power=2)
+        for i in range(1, 8):
+            self.event(100 + 3600 * i, 100 - 5 * i)
+        self.assertEqual([(kind, start) for kind, start, *rest in self.sessions()], [(history.CHARGE, 10), (history.DISCHARGE, 100)])
+        self.assertEqual(self.estimates(), {"2027-01": 12.0})
+
     def testTimeOnTheDockAtFullIsntBatteryUse(self):
         self.marker(0, history.ORIGIN_WAKE)
         self.event(5, 95, charging=hidpp.CHARGING_CHARGING, power=2)

@@ -2077,14 +2077,11 @@ def largeStepFigures(db, mouseId):
         # the open discharge ends at the reading its saved state names, since a reboot that set the clock back can leave an older reading dated after it
         if (endAt is None and saved is not None and saved["session"] == sessionId):
             endAt = saved["at"]
-        if (endAt is None):
-            rows = db.execute("select at, origin, percent, charging, power from readings where mouseId = ? and at >= ? order by at, seq", (mouseId, startAt)).fetchall()
-        else:
-            rows = db.execute("select at, origin, percent, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, startAt, endAt)).fetchall()
-        readings = [row for row in rows if row[1] in READING_ORIGINS]
+        rows = dischargeRows(db, mouseId, sessionId, startAt, endAt, readingCount)
         # a clock set back can date another session's readings among this one's, and then its own can't be told apart
-        if (len(readings) != readingCount):
+        if (rows is None):
             continue
+        readings = [row for row in rows if row[1] in READING_ORIGINS]
         awakeTotals, runs = stepRuns(rows, startAt)
         for run in runs:
             seconds = awakeTotals[run["end"]] - awakeTotals[run["start"]] if run["single"] else 0
@@ -2097,6 +2094,39 @@ def largeStepFigures(db, mouseId):
         totals[0] += seconds
         totals[1] += points
     return {month: seconds / 60 / points for month, (seconds, points) in months.items()}, drops
+
+
+def dischargeRows(db, mouseId, sessionId, startAt, endAt, readingCount):
+    # the rows of one discharge, or None when its own readings can't be told from another session's
+    if (endAt is None):
+        rows = db.execute("select at, seq, origin, percent, charging, power from readings where mouseId = ? and at >= ? order by at, seq", (mouseId, startAt)).fetchall()
+    else:
+        rows = db.execute("select at, seq, origin, percent, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, startAt, endAt)).fetchall()
+    readings = [row for row in rows if row[2] in READING_ORIGINS]
+    # a session that ends in the second the next one starts holds the lower seqs in that second, so the session before can own the first readings of the start second and the one after the last of the end second, while a charge saved across a rest owns no readings
+    before = db.execute("select id, startAt, endAt, readingCount from sessions where mouseId = ? and id < ? order by id desc limit 1", (mouseId, sessionId)).fetchone()
+    after = db.execute("select startAt, readingCount from sessions where mouseId = ? and id > ? order by id limit 1", (mouseId, sessionId)).fetchone()
+    startShared = before is not None and before[3] > 0 and before[2] == startAt
+    endShared = endAt is not None and endAt != startAt and after is not None and after[1] > 0 and after[0] == endAt
+    spare = len(readings) - readingCount
+    dropStart = 0
+    if (startShared):
+        # the session before says how many of the start second's readings are its own, as long as its own start second isn't shared too
+        if (db.execute("select 1 from sessions where mouseId = ? and id < ? and readingCount > 0 and endAt = ? limit 1", (mouseId, before[0], before[1])).fetchone() is not None):
+            return None
+        earlier = db.execute("select count(*) from readings where mouseId = ? and at >= ? and at < ? and origin in (0, 1, 5)", (mouseId, before[1], startAt)).fetchone()[0]
+        dropStart = before[3] - earlier
+    dropEnd = spare - dropStart if endShared else 0
+    atStart = [row for row in readings if row[0] == startAt]
+    atEnd = [row for row in readings if row[0] == endAt]
+    # each session keeps at least its own first or last reading in the shared second
+    if (dropStart < 0 or dropEnd < 0 or dropStart + dropEnd != spare or (dropStart and dropStart >= len(atStart)) or (dropEnd and dropEnd >= len(atEnd))):
+        return None
+    # the markers in a shared second go with the readings beside them
+    first = atStart[dropStart][1] if dropStart else None
+    last = atEnd[len(atEnd) - dropEnd - 1][1] if dropEnd else None
+    kept = [row for row in rows if not (first is not None and row[0] == startAt and row[1] < first) and not (last is not None and row[0] == endAt and row[1] > last)]
+    return [(at, origin, percent, charging, power) for at, seq, origin, percent, charging, power in kept]
 
 
 def addDischargeEstimates(monthly, estimates):
