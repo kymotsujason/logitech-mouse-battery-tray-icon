@@ -2752,8 +2752,8 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.sessions(), old)
         self.assertNotIn("left as they were", self.errors.getvalue())
 
-    def testARiseReadOnTheCableKeepsTheChargeInTheRebuild(self):
-        # a mouse can report full or its power byte on the cable at the rise, which the live rules still rejoin when the level falls back
+    def testARiseReadOnTheCableKeepsTheChargeLiveAndInTheRebuild(self):
+        # a mouse can report full or its power byte on the cable at the rise, which is a charge even when the level falls back once it's off the cable
         def full():
             self.event(0, 94)
             self.marker(600, history.ORIGIN_GAP)
@@ -2771,18 +2771,25 @@ class RebuildTests(RecorderCase):
 
         for script in (full, powered):
             self.startOver()
-            script()
-            self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
-            self.startOver()
-            with self.underOldRules():
-                script()
-            old = self.sessions()
-            self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-            with self.db() as db:
-                db.execute("delete from rules")
-            self.reopen()
-            self.assertEqual(self.sessions(), old)
+            old, live = self.rebuiltLikeTheLiveRules(script)
+            self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+            self.assertEqual(old, live)
         self.assertNotIn("left as they were", self.errors.getvalue())
+
+    def testACoarseMouseFoundFullOnItsCableKeepsTheCharge(self):
+        # topped up from 95 while nothing watched, so the rise of one step is all the readings show, and the cable says it was a charge
+        def script(charging, power):
+            self.event(0, 95)
+            self.marker(600, history.ORIGIN_GAP)
+            self.event(9001, 100, charging=charging, power=power)
+            self.event(9200, 95)
+
+        old, live = self.rebuiltLikeTheLiveRules(lambda: script(hidpp.CHARGING_FULL, 1))
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual(old, live)
+        self.startOver()
+        script(hidpp.CHARGING_DISCHARGING, 0)
+        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
 
     def testARiseInTheFirstMinuteOfADischargeKeepsTheChargeAndNamesTheMouse(self):
         # live, the fall goes into the discharge the rise ended, which is still in its first minute, so it starts from the settled level, which its saved start can't show

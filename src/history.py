@@ -243,6 +243,10 @@ def newestRow(db, mouseId):
     return db.execute("select at, origin from readings where mouseId = ? order by at desc, seq desc limit 1", (mouseId,)).fetchone()
 
 
+def onExternalPower(row):
+    return row.charging in hidpp.EXTERNAL_POWER or bool(row.power)
+
+
 def differs(row, saved):
     if (saved is None):
         return True
@@ -1025,13 +1029,14 @@ class Track:
                 # a charging code wins over the rise rules, so no inferred charge is saved and this one starts normally
                 self.endSession(writer)
                 self.startSession(row, previous, boundary, writer, CHARGE, fromCode=True)
-            elif (boundary and rise is not None and rise >= (COARSE_CHARGE_RISE if self.coarse else CHARGE_RISE)):
+            elif (boundary and rise is not None and rise >= (CHARGE_RISE if onExternalPower(row) or not self.coarse else COARSE_CHARGE_RISE)):
                 # a charge done while the mouse slept or the service was down shows only its two ends
                 ended = session
                 self.endSession(writer)
                 chargeId = self.saveChargeAcross(previous, row, writer) if guessesCharges else None
                 self.startSession(row, previous, boundary, writer, DISCHARGE)
-                if (guessesCharges):
+                # a mouse found on its cable, such as one reporting full there, was charged, so its level falling once it's off the cable is no rebound
+                if (guessesCharges and not onExternalPower(row)):
                     self.rebound = Rebound(ended, chargeId, self.session.id, row, rise)
             elif (not boundary and guessesCharges and self.risesToCharge(rise)):
                 self.endSession(writer)
