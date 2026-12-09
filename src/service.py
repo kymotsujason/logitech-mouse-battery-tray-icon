@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import fcntl
 import json
 import os
@@ -47,7 +48,11 @@ def writeAll(handle, data):
     view = memoryview(data)
     offset = 0
     while (offset < len(view)):
-        offset += os.pwrite(handle, view[offset:], offset)
+        count = os.pwrite(handle, view[offset:], offset)
+        # a write that takes nothing would leave the thread spinning with no answer
+        if (count == 0):
+            raise OSError(errno.EIO, "The file took none of the copy")
+        offset += count
 
 
 class ExportWriter(QObject):
@@ -61,6 +66,7 @@ class ExportWriter(QObject):
 
     def write(self, handle, data, replies):
         written, refused, failed = replies
+        reply = failed
         try:
             if (not writableFile(handle)):
                 reply = refused
@@ -69,10 +75,15 @@ class ExportWriter(QObject):
                 reply = written
         except OSError as error:
             printLine("Couldn't write an exported history: " + str(error))
-            reply = failed
         finally:
-            os.close(handle)
-        self.finished.emit(reply)
+            # a filesystem such as NFS can report a failed write only at the close, and the answer goes out whatever happens, or every export is refused until a restart
+            try:
+                os.close(handle)
+            except OSError as error:
+                printLine("Couldn't finish writing an exported history: " + str(error))
+                if (reply is written):
+                    reply = failed
+            self.finished.emit(reply)
 
 
 @pyqtClassInfo("D-Bus Interface", serviceState.INTERFACE)
@@ -222,7 +233,16 @@ class BatteryService(QDBusAbstractAdaptor):
         self.exporting = True
         # Qt frees the message once the slot returns, so the writer carries every answer instead of the message
         replies = (message.createReply(), message.createErrorReply(serviceState.INVALID_ARGS, EXPORT_FILE_TEXT), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file."))
-        self.exportWriter.start(copy, data, replies)
+        try:
+            self.exportWriter.start(copy, data, replies)
+        except RuntimeError as error:
+            # a writer that never started never answers or frees the next export
+            printLine("Couldn't start writing an exported history: " + str(error))
+            try:
+                os.close(copy)
+            except OSError:
+                pass
+            self.onExported(replies[2])
 
     def onExported(self, reply):
         self.exporting = False

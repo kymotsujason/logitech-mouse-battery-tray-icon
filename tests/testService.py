@@ -675,6 +675,52 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertIn("No space left on device", errors.getvalue())
         self.assertEqual(self.export()[0], [])
 
+    def testACloseThatFailsAnswersExportFailedAndFreesTheNextExport(self):
+        # NFS can report a write that failed only when the file is closed
+        close = os.close
+
+        def closeFailingOffTheLoop(handle):
+            close(handle)
+            if (threading.current_thread() is not threading.main_thread()):
+                raise OSError(errno.EIO, "Input/output error")
+
+        errors = io.StringIO()
+        with mock.patch.object(service.os, "close", side_effect=closeFailingOffTheLoop), mock.patch.object(sys, "stderr", errors):
+            self.assertEqual(self.export()[0], serviceState.EXPORT_FAILED)
+        self.assertIn("Input/output error", errors.getvalue())
+        self.assertFalse(self.served[1].exporting)
+        self.assertEqual(self.export()[0], [])
+
+    def testAWriterThatCantStartAnswersExportFailedAndFreesTheNextExport(self):
+        errors = io.StringIO()
+        with mock.patch.object(self.served[1].exportWriter, "start", side_effect=RuntimeError("can't start new thread")), mock.patch.object(sys, "stderr", errors):
+            self.assertEqual(self.export()[0], serviceState.EXPORT_FAILED)
+        self.assertIn("can't start new thread", errors.getvalue())
+        self.assertFalse(self.served[1].exporting)
+        self.assertEqual(self.export()[0], [])
+
+    def testAWriteThatTakesNothingFailsInsteadOfSpinning(self):
+        path = os.path.join(self.folder, "stuck.sqlite3")
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        raised = []
+
+        def write():
+            try:
+                service.writeAll(handle, b"data")
+            except OSError as error:
+                raised.append(error.errno)
+
+        try:
+            with mock.patch.object(service.os, "pwrite", return_value=0):
+                thread = threading.Thread(target=write, daemon=True)
+                thread.start()
+                thread.join(2)
+                spinning = thread.is_alive()
+        finally:
+            # a loop still spinning hits the closed descriptor once the real pwrite is back, and ends
+            os.close(handle)
+        self.assertEqual((spinning, raised), (False, [errno.EIO]))
+
     def testAnExportWhileAnotherIsWritingIsRefused(self):
         self.served[1].exporting = True
         self.assertEqual(self.export()[0], serviceState.READ_ALL_LIMITED)

@@ -247,7 +247,12 @@ class MouseBatteryApp(QObject):
     def exportHistory(self):
         # the entry stays off until the copy is saved, so a double click doesn't start a second one
         self.exportAction.setEnabled(False)
-        self.serviceWatcher.exportHistory(self.onHistoryExported)
+        try:
+            self.serviceWatcher.exportHistory(self.onHistoryExported)
+        except Exception:
+            # a copy that never started never answers, which would leave the entry off until the tray restarts
+            self.exportAction.setEnabled(True)
+            sys.excepthook(*sys.exc_info())
 
     def onHistoryExported(self, path, error):
         self.exportAction.setEnabled(True)

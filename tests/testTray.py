@@ -305,6 +305,14 @@ class AppTests(unittest.TestCase):
         self.assertTrue(mouseApp.tray.isVisible())
         self.assertEqual(hooked, [RuntimeError])
 
+    def testAnExportThatCantStartTurnsItsEntryBackOn(self):
+        mouseApp = self.makeApp(False)
+        hooked = []
+        with mock.patch.object(mouseApp.serviceWatcher, "exportHistory", side_effect=RuntimeError("no copy")), mock.patch.object(tray.sys, "excepthook", lambda *info: hooked.append(info[0])):
+            mouseApp.exportAction.trigger()
+        self.assertTrue(mouseApp.exportAction.isEnabled())
+        self.assertEqual(hooked, [RuntimeError])
+
     def testMenuLinesAndTooltipFollowTheMice(self):
         mouseApp = self.makeApp(True)
         self.assertTrue(waitUntil(lambda: [action.text() for action in mouseApp.statusActions] == ["Can't reach the battery service."]))
