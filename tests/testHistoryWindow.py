@@ -616,6 +616,23 @@ class WindowTests(WindowCase):
         self.assertEqual(self.watcher.asked, ["02bc524c"] * 2)
         self.assertFalse(window.message.isVisibleTo(window))
 
+    def testEstimatedSlotsReachTheChart(self):
+        summary = reply("02bc524c")
+        summary["recent"] = [[NOW - 7200, 70, None, None, False], [NOW, 62, None, None, False]]
+        summary["recentEstimated"] = [0]
+        self.watcher.answers["02bc524c"] = (summary, None)
+        window = self.opened(entry())
+        self.assertEqual(window.levelChart.estimated, {0})
+        month = levelsReply("02bc524c", "month")
+        month["estimated"] = [2, 3]
+        self.watcher.levelAnswers[("02bc524c", "month")] = (month, None)
+        window.pickRange("month")
+        self.assertEqual(window.levelChart.estimated, {2, 3})
+        # a service from before estimates sends no field
+        self.watcher.levelAnswers[("02bc524c", "day")] = (levelsReply("02bc524c", "day"), None)
+        window.pickRange("day")
+        self.assertEqual(window.levelChart.estimated, set())
+
     def testARangeErrorThatLandsWhileClosedLeavesTheNextOpenItsTry(self):
         window = self.opened(entry())
         self.watcher.holdLevels = True

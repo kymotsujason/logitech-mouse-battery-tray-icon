@@ -39,12 +39,13 @@ ROUGH_TEXT = "This mouse reports only rough levels, so drain and charge speed ca
 VOLTAGE_TEXT = "This mouse reports only its voltage, so drain and charge speed can't be measured."
 NO_WAKES_TEXT = "This mouse doesn't say when it wakes, so drain can't be measured. Charging speed still can."
 UPOWER_NO_SLEEP_TEXT = "Tracking has started. Drain is measured once this mouse has been seen falling asleep and waking up, and charging speed already is."
-LARGE_STEPS_TEXT = "This mouse reports its level in large steps, so drain can't be measured."
+# a mouse that reports in large steps has its figures worked out from whole steps and whole charges, so its learning line says so in place of "Still learning."
+LARGE_STEPS_LEAD = "This mouse reports its level in large steps, so its figures are estimates. "
 WAKES_UNSEEN_TEXT = "This mouse's wakes aren't visible yet, so drain isn't being measured."
 FIRST_FIGURES_TEXT = "Still learning. The first figures come after a few charges."
 WEAR_STARTS_TEXT = "Still learning. The wear check starts after a few more charges."
 WEAR_DEPTH_TEXT = "Still learning. The wear check needs charges that run the battery down to about 55%."
-CAPABILITY_TEXTS = (ROUGH_TEXT, VOLTAGE_TEXT, NO_WAKES_TEXT, UPOWER_NO_SLEEP_TEXT, LARGE_STEPS_TEXT, WAKES_UNSEEN_TEXT)
+CAPABILITY_TEXTS = (ROUGH_TEXT, VOLTAGE_TEXT, NO_WAKES_TEXT, UPOWER_NO_SLEEP_TEXT, WAKES_UNSEEN_TEXT)
 USE_FRESH_DAYS = 7
 READY_SESSIONS = history.BASELINE_SESSIONS + history.WINDOW_SESSIONS + history.WINDOWS - 1
 EARLY_READY_SESSIONS = history.EARLY_BASELINE_SESSIONS + history.EARLY_WINDOW_SESSIONS + history.WINDOWS - 1
@@ -164,10 +165,15 @@ def drainMessage(summary, reading, hasUse):
         if (summary.get("source") == history.SOURCE_UPOWER):
             return Line(LEARNING, UPOWER_NO_SLEEP_TEXT)
         return Line(LEARNING, NO_WAKES_TEXT)
-    if (summary["drain"].get("largeSteps")):
-        return Line(LEARNING, LARGE_STEPS_TEXT)
     if (not wakesVisible):
         return Line(LEARNING, WAKES_UNSEEN_TEXT)
+    line = learningLine(summary, hasUse)
+    if (summary["drain"].get("largeSteps")):
+        return Line(LEARNING, LARGE_STEPS_LEAD + line.text.removeprefix("Still learning. "))
+    return line
+
+
+def learningLine(summary, hasUse):
     counts = sorted((entry.get("sessions", 0) for entry in summary["drain"]["buckets"]), reverse=True)
     best = counts[READY_BUCKETS - 1] if len(counts) >= READY_BUCKETS else 0
     if (best < 1):
@@ -182,9 +188,7 @@ def drainMessage(summary, reading, hasUse):
     return Line(LEARNING, "Still learning. The full wear check needs about " + str(left) + " more " + ("charge" if left == 1 else "charges") + ".")
 
 
-def useLine(summary, reading, now):
-    if (reading is not None and reading.percent is None and (reading.level is not None or reading.millivolts is not None)):
-        return None
+def useMinutes(summary, now):
     months = [month for month in summary["monthly"] if month["drain"] is not None]
     if (not months):
         return None
@@ -193,7 +197,16 @@ def useLine(summary, reading, now):
     moment = time.gmtime(now)
     if (len(months) > 1 and chosen["month"] == "%04d-%02d" % (moment.tm_year, moment.tm_mon) and moment.tm_mday <= USE_FRESH_DAYS):
         chosen = months[-2]
-    return Line(INFO, "A full charge gives about " + duration(chosen["drain"] * 100) + " of use.")
+    return chosen["drain"]
+
+
+def useLine(summary, reading, now):
+    if (reading is not None and reading.percent is None and (reading.level is not None or reading.millivolts is not None)):
+        return None
+    minutes = useMinutes(summary, now)
+    if (minutes is None):
+        return None
+    return Line(INFO, "A full charge gives about " + duration(minutes * 100) + " of use.")
 
 
 def chargeTimeText(minutes):
@@ -289,21 +302,46 @@ def lastChargedText(summary):
     return mice.MONTH_NAMES[moment.tm_mon - 1] + " " + str(moment.tm_mday) + ", " + powerLabel(lastCharge["power"])
 
 
-def openFigures(summary, reading):
+def profileMinutes(summary, power, percent):
+    # a large step mouse's past pace in each range of 10, where a range it hasn't charged through takes its nearest one's, the higher on a tie since charging slows near full
+    ranges = next((dict((start, minutes) for start, minutes in entries) for entryPower, entries in summary.get("chargeProfile") or [] if entryPower == power), None)
+    if (not ranges):
+        return None
+    total = 0
+    for point in range(percent, 100):
+        start = point // 10 * 10
+        nearest = min(ranges, key=lambda known: (abs(known - start), -known))
+        total += ranges[nearest]
+    return total
+
+
+def openFigures(summary, reading, now):
     opened = summary.get("open")
-    if (opened is None or opened["median"] is None or reading is None or reading.percent is None):
+    if (reading is None or reading.percent is None):
         return (None, None)
-    if (opened["kind"] == DISCHARGE and reading.charging not in hidpp.EXTERNAL_POWER and opened["count"] >= TIME_LEFT_DROPS):
-        return (opened["median"] * reading.percent, None)
-    if (opened["kind"] == CHARGE and reading.charging in (hidpp.CHARGING_CHARGING, hidpp.CHARGING_SLOW) and opened["count"] >= TIME_TO_FULL_RISES):
-        return (None, opened["median"] * (100 - reading.percent))
+    largeSteps = summary["drain"].get("largeSteps")
+    charging = reading.charging in (hidpp.CHARGING_CHARGING, hidpp.CHARGING_SLOW)
+    if (largeSteps and opened is not None and opened["kind"] == CHARGE and charging):
+        profiled = profileMinutes(summary, opened.get("power"), reading.percent)
+        if (profiled is not None):
+            return (None, profiled)
+    if (opened is not None and opened["median"] is not None):
+        if (opened["kind"] == DISCHARGE and reading.charging not in hidpp.EXTERNAL_POWER and opened["count"] >= TIME_LEFT_DROPS):
+            return (opened["median"] * reading.percent, None)
+        if (opened["kind"] == CHARGE and charging and opened["count"] >= TIME_TO_FULL_RISES):
+            return (None, opened["median"] * (100 - reading.percent))
+    # a large step mouse rarely gets five whole drops in one discharge, so its time left comes from its estimated hours of use
+    if (largeSteps and (opened is None or opened["kind"] == DISCHARGE) and reading.charging not in hidpp.EXTERNAL_POWER):
+        minutes = useMinutes(summary, now)
+        if (minutes is not None):
+            return (minutes * reading.percent, None)
     return (None, None)
 
 
 def assess(summary, reading=None, now=None):
     now = time.time() if now is None else now
     lines, readyRanges = healthLines(summary, reading, now)
-    timeLeft, timeToFull = openFigures(summary, reading)
+    timeLeft, timeToFull = openFigures(summary, reading, now)
     hours, byPower = monthlySeries(summary)
     drained = sum(month["drained"] for month in summary["monthly"])
     return Health(lines, symbolFor(lines[0] if lines else None), readyRanges, timeLeft, timeToFull, math.floor(drained / 100), lastChargedText(summary), chargingSpeedText(summary), hours, byPower)

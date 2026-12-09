@@ -1241,6 +1241,7 @@ class HistoryWindow(QWidget):
         self.levelRange = levelRange if levelRange in RANGE_NAMES else "week"
         # each mouse's slots per range, dropped with its history reply, since a new reply means new readings
         self.levels = {}
+        self.levelEstimates = {}
         # the ranges asked for since each mouse's last history reply, while older slots stay drawn until their new answer
         self.freshLevels = set()
         self.levelErrors = {}
@@ -1529,6 +1530,8 @@ class HistoryWindow(QWidget):
             return
         if (levels is not None):
             self.levels.setdefault(key, {})[rangeName] = levels["slots"]
+            # a service from before estimates sends none
+            self.levelEstimates[(key, rangeName)] = levels.get("estimated") if isinstance(levels.get("estimated"), list) else []
             self.freshLevels.add((key, rangeName))
             self.levelErrors.pop((key, rangeName), None)
             self.levelReloadFailed.discard((key, rangeName))
@@ -1554,6 +1557,7 @@ class HistoryWindow(QWidget):
     def forgetLevels(self, key=None):
         if (key is None):
             self.levels.clear()
+            self.levelEstimates.clear()
             self.freshLevels.clear()
             self.levelErrors.clear()
             self.pendingLevels.clear()
@@ -1866,7 +1870,8 @@ class HistoryWindow(QWidget):
             if (self.levelChartKey == key and self.levelChart.rangeName != rangeName):
                 growMs = self.crossfadeLevelChart()
             self.loadingTimer.stop()
-            self.levelChart.setSlots(summary.get("recent") or [], voltage, rangeName, rough=rough, growMs=growMs)
+            estimated = summary.get("recentEstimated") if isinstance(summary.get("recentEstimated"), list) else []
+            self.levelChart.setSlots(summary.get("recent") or [], voltage, rangeName, rough=rough, growMs=growMs, estimated=estimated)
             self.levelChartKey = key
             return
         slots = self.levels.get(key, {}).get(rangeName)
@@ -1877,7 +1882,7 @@ class HistoryWindow(QWidget):
                 growMs = self.crossfadeLevelChart()
             self.loadingTimer.stop()
             self.loadingShown = None
-            self.levelChart.setSlots(slots, voltage, rangeName, rough=rough, growMs=growMs)
+            self.levelChart.setSlots(slots, voltage, rangeName, rough=rough, growMs=growMs, estimated=self.levelEstimates.get((key, rangeName), []))
             self.levelChartKey = key
         elif (error in RESTART_LEVEL_ERRORS):
             self.loadingTimer.stop()

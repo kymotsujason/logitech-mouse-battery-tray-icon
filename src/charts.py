@@ -20,6 +20,8 @@ LEVEL_EMPTY = RANGE_EMPTY["week"]
 MAX_BAR_WIDTH = 24
 BAR_RADIUS = 4
 BAR_BOTTOM_ALPHA = 0.55
+# a bar filled in across a stretch nothing watched is drawn this much fainter than a measured one
+ESTIMATED_ALPHA = 0.35
 DOT_RADIUS = 4
 DOT_RING = 2
 DOT_RISE = 8
@@ -145,6 +147,7 @@ class LevelChart(Chart):
     def __init__(self, parent=None):
         super().__init__(RANGE_TITLES["week"], parent)
         self.slots = []
+        self.estimated = set()
         self.voltage = False
         self.rough = False
         self.rangeName = "week"
@@ -175,12 +178,14 @@ class LevelChart(Chart):
         p = self.morphProgress
         return QRectF(start.x() + (target.x() - start.x()) * p, start.y() + (target.y() - start.y()) * p, start.width() + (target.width() - start.width()) * p, start.height() + (target.height() - start.height()) * p)
 
-    def setSlots(self, slots, voltage=False, rangeName="week", message=None, rough=False, growMs=0):
+    def setSlots(self, slots, voltage=False, rangeName="week", message=None, rough=False, growMs=0, estimated=()):
+        estimated = {index for index in estimated if isinstance(index, int) and 0 <= index < len(slots)}
         # every state change sets the slots again, so the bar under the pointer keeps its readout until the range changes, a message takes the bars' place, or the bar is gone
         if (rangeName != self.rangeName or message is not None or (self.hover is not None and self.hover >= len(slots))):
             self.hover = None
         if (self.isVisible() and rangeName == self.rangeName and message is None and self.message is None and slots == self.slots and voltage == self.voltage and rough == self.rough):
-            # nothing changed, so a morph still running carries on
+            # nothing else changed, so a morph still running carries on
+            self.estimated = estimated
             self.update()
             return
         # every slot edge follows the reply's own moment, so once they've moved half a slot each bar would morph towards its neighbor's old height
@@ -191,6 +196,7 @@ class LevelChart(Chart):
         rects = [None] * len(slots) if grows else [self.shownRect(index) for index in range(len(self.slots))] if morphs else None
         self.morph.stop()
         self.slots = slots
+        self.estimated = estimated
         self.voltage = voltage
         self.rough = rough
         self.rangeName = rangeName
@@ -374,12 +380,19 @@ class LevelChart(Chart):
             moment = time.localtime(slot[0])
             when = mice.DAY_NAMES[moment.tm_wday] + time.strftime(" %H:%M", moment)
             charging = ", charging" if slot[4] else ""
+            if (index in self.estimated):
+                charging = ", estimated"
             if (self.voltage):
                 return when + ", " + str(slot[3]) + " mV" + charging
             if (slot[1] is None):
                 return when + ", " + str(slot[2]) + charging
             return when + ", " + str(slot[1]) + "%" + charging
         begin = time.localtime(start)
+        if (index in self.estimated):
+            return self.spanText(slot, begin) + ", estimated"
+        return self.spanText(slot, begin)
+
+    def spanText(self, slot, begin):
         if (self.rangeName == "month"):
             when = mice.MONTH_NAMES[begin.tm_mon - 1] + " " + str(begin.tm_mday) + time.strftime(", %H:%M to ", begin) + time.strftime("%H:%M", time.localtime(slot[0]))
         elif (self.rangeName == "all"):
@@ -419,11 +432,13 @@ class LevelChart(Chart):
                 charging = False
                 continue
             color = self.barColor(index)
+            fade = ESTIMATED_ALPHA if index in self.estimated else 1.0
             top = QColor(color)
+            top.setAlphaF(fade)
             bottom = QColor(color)
-            bottom.setAlphaF(BAR_BOTTOM_ALPHA)
+            bottom.setAlphaF(BAR_BOTTOM_ALPHA * fade)
             if (index == self.hover):
-                bottom.setAlphaF(min(1.0, BAR_BOTTOM_ALPHA * 2))
+                bottom.setAlphaF(min(1.0, BAR_BOTTOM_ALPHA * 2) * fade)
             fill = QLinearGradient(rect.topLeft(), rect.bottomLeft())
             fill.setColorAt(0, top)
             fill.setColorAt(1, bottom)

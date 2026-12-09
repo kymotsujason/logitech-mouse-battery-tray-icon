@@ -70,6 +70,24 @@ class LevelChartTests(ChartCase):
         self.assertEqual(charts.slotValue([NOW, None, "good", None, False]), 70)
         self.assertIsNone(charts.slotValue([NOW, None, "unknown level", None, False]))
 
+    def testAnEstimatedBarIsFadedAndSaysSo(self):
+        chart = self.make(charts.LevelChart())
+        chart.resize(700, 238)
+        chart.setSlots(slots(), estimated=[3])
+        image = rendered(chart)
+        area = chart.area()
+        real = chart.barRect(2)
+        guessed = chart.barRect(3)
+        self.assertLess(image.pixelColor(int(guessed.center().x()), int(guessed.top() + 4)).alpha(), image.pixelColor(int(real.center().x()), int(real.top() + 4)).alpha())
+        self.assertTrue(chart.hoverText(3).endswith(", estimated"))
+        self.assertFalse(chart.hoverText(2).endswith(", estimated"))
+
+    def testNewEstimatesRedrawTheSameSlots(self):
+        chart = self.make(charts.LevelChart())
+        chart.setSlots(slots())
+        chart.setSlots(slots(), estimated=[3])
+        self.assertEqual(chart.estimated, {3})
+
     def testHoveringABarPicksIt(self):
         chart = self.make(charts.LevelChart())
         chart.setSlots(slots())

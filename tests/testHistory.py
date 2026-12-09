@@ -671,6 +671,97 @@ class SessionTests(RecorderCase):
         self.event(30000, 90)
         self.assertEqual([(s[0], s[9]) for s in self.sessions()], [(0, 0), (1, 1), (0, 0)])
 
+    def rest(self, start, end):
+        self.marker(start, history.ORIGIN_ASLEEP)
+        self.marker(end, history.ORIGIN_WAKE)
+
+    def testAReboundAfterARestIsNoCharge(self):
+        # a friend's PRO X Wireless read 41, rested, woke at 47, and fell back to 41 within 17 minutes (2026-10-22)
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 45)
+        self.event(9400, 43)
+        self.assertEqual([(s[0], s[1], s[2], s[3], s[6], s[9]) for s in self.sessions()], [(0, 0, None, 41, 4, 0)])
+
+    def testAReboundsStepsMoveToTheDischargeItRejoins(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 46)
+        self.event(9200, 44)
+        self.event(9300, 43)
+        with self.db() as db:
+            sessionIds = {row[0] for row in db.execute("select id from sessions")}
+            stepSessions = {row[0] for row in db.execute("select session from steps")}
+        self.assertEqual(len(sessionIds), 1)
+        self.assertEqual(stepSessions, sessionIds)
+
+    def testAReboundIsntDrainedTwice(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 44)
+        self.event(20000, 38)
+        self.event(20600, 38, charging=1, power=1)
+        drained = sum(month["drained"] for month in self.recorder.summary(KEY)["monthly"])
+        self.assertEqual(drained, 3)
+
+    def testDropsWhileAReboundSettlesArentMeasured(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 44)
+        for index, percent in enumerate((43, 42, 41, 40, 39)):
+            self.event(9200 + 100 * index, percent)
+        self.event(11400, 38)
+        self.event(13200, 37)
+        self.assertEqual([(s[3], s[4]) for s in self.steps() if s[6]], [(38, 37)])
+
+    def testARiseThatHoldsIsStillACharge(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 46)
+        self.event(9001 + history.REBOUND_SECONDS + 1, 44)
+        self.assertEqual([(s[0], s[3], s[4], s[9]) for s in self.sessions()], [(0, 41, 41, 0), (1, 41, 47, 1), (0, 47, None, 0)])
+
+    def testAReboundSurvivesARestart(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        self.event(9100, 44)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(9700, 43)
+        self.assertEqual([(s[0], s[3], s[6]) for s in self.sessions()], [(0, 41, 4)])
+
+    def testAMouseWithFivePointStepsNeedsTwoStepsAcrossARest(self):
+        # a friend's MX Master 3S reports in steps of 5, and woke a step higher after most rests (2026-10-14)
+        self.event(0, 30)
+        self.rest(600, 7000)
+        self.event(7001, 35)
+        self.assertEqual([s[0] for s in self.sessions()], [0])
+        self.rest(7600, 30000)
+        self.event(30001, 45)
+        self.assertEqual([(s[0], s[3], s[4], s[9]) for s in self.sessions()], [(0, 30, 35, 0), (1, 35, 45, 1), (0, 45, None, 0)])
+
+    def testAMouseWithFinerStepsNeedsFivePointsAcrossARest(self):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 46)
+        self.assertEqual([(s[0], s[9]) for s in self.sessions()], [(0, 0), (1, 1), (0, 0)])
+
+    def testFinerStepsAreFoundAfterARestart(self):
+        self.event(0, 41)
+        self.event(600, 40)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(9000, 45)
+        self.assertEqual([(s[0], s[9]) for s in self.sessions()], [(0, 0), (1, 1), (0, 0)])
+
     def testAChargingCodeWinsOverTheFivePointRule(self):
         self.event(0, 40)
         self.marker(600, history.ORIGIN_GAP)
@@ -992,11 +1083,11 @@ class ClockFrameTests(RecorderCase):
     def testARestartAfterTheClockStepsBackComparesWithTheNewestReading(self):
         self.event(7200, 50)
         self.clock.jump(-7200)
-        self.event(600, 40)
+        self.event(600, 41)
         self.restart()
         # five points up from the newest reading, across the restart's gap, is a charge done while nothing watched
-        self.event(1200, 45)
-        self.assertIn((history.CHARGE, 600, 1200, 40, 45), [s[:5] for s in self.sessions()])
+        self.event(1200, 46)
+        self.assertIn((history.CHARGE, 600, 1200, 41, 46), [s[:5] for s in self.sessions()])
 
     def testTheOpenSummaryAfterTheClockStepsBackKeepsItsSteps(self):
         self.recorder.setWakeSupport(KEY, True)
@@ -1038,11 +1129,11 @@ class ClockFrameTests(RecorderCase):
         self.event(7200, 50)
         self.restart()
         self.clock.jump(-7200)
-        self.event(600, 40)
+        self.event(600, 41)
         self.restart()
         # five points up from the newest reading, across the restart's gap, is a charge done while nothing watched
-        self.event(1200, 45)
-        self.assertIn((history.CHARGE, 600, 1200, 40, 45), [s[:5] for s in self.sessions()])
+        self.event(1200, 46)
+        self.assertIn((history.CHARGE, 600, 1200, 41, 46), [s[:5] for s in self.sessions()])
 
     def testTheLastChargeAfterARebootWithTheClockBehindIsTheNewestOne(self):
         self.clock.jump(7200)
@@ -2247,6 +2338,34 @@ class RecoveryTests(RecorderCase):
         self.assertEqual([row[:2] for row in self.rows()], [(0, history.ORIGIN_UPOWER), (1000, history.ORIGIN_GAP)])
 
 
+class SmoothTests(unittest.TestCase):
+    def testAStepFallsEvenlyOverTheTimeTheMouseWasAwake(self):
+        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (5400, history.ORIGIN_READ, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0)]
+        # the 85 step took an hour, 12 minutes a point, so the 90 before it is drawn from 5 points earlier and the open 80 from its middle
+        self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 85.0, 82.5])
+
+    def testASleepHoldsTheLevel(self):
+        rows = [(0, history.ORIGIN_EVENT, 85, 0), (600, history.ORIGIN_ASLEEP, None, None), (10000, history.ORIGIN_WAKE, None, None), (10000, history.ORIGIN_READ, 85, 0), (10600, history.ORIGIN_EVENT, 80, 0), (11000, history.ORIGIN_GAP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20600, history.ORIGIN_EVENT, 75, 0)]
+        # the 80 step took 1000 awake seconds, so the 85 before it falls a point every 200, and nothing falls while asleep or unwatched
+        self.assertEqual(history.smoothPercents(rows), [87.5, None, None, 85.5, 82.5, None, 80.5, 77.5])
+
+    def testTheOpenStepFallsAtTheMeasuredPaceAndStopsAtItsBottom(self):
+        rows = [(0, history.ORIGIN_EVENT, 90, 0), (1200, history.ORIGIN_EVENT, 85, 0), (2400, history.ORIGIN_EVENT, 80, 0), (3000, history.ORIGIN_READ, 80, 0), (9000, history.ORIGIN_READ, 80, 0)]
+        self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 80.0, 77.5])
+
+    def testChargingAndRisesKeepTheirOwnLevels(self):
+        rows = [(0, history.ORIGIN_EVENT, 20, 1), (600, history.ORIGIN_EVENT, 25, 1), (1200, history.ORIGIN_EVENT, 30, 0)]
+        self.assertEqual(history.smoothPercents(rows), [20, 25, 30])
+
+    def testAStepWithNoPaceKeepsItsLevel(self):
+        rows = [(0, history.ORIGIN_EVENT, 60, 0), (600, history.ORIGIN_READ, 60, 0)]
+        self.assertEqual(history.smoothPercents(rows), [60, 60])
+
+    def testTheLineStaysBetweenEmptyAndFull(self):
+        rows = [(0, history.ORIGIN_EVENT, 100, 0), (3600, history.ORIGIN_EVENT, 95, 0), (7200, history.ORIGIN_EVENT, 90, 0)]
+        self.assertEqual(history.smoothPercents(rows)[0], 100)
+
+
 class SummaryTests(RecorderCase):
     def setUp(self):
         super().setUp()
@@ -2291,7 +2410,7 @@ class SummaryTests(RecorderCase):
         # any local account may send any key, so it's bound as a parameter and never read as SQL
         for key in ("x' or '1'='1", "'; drop table readings; --", "k" * 100000, ""):
             self.assertEqual(self.recorder.summary(key), history.emptyHistory(key))
-            self.assertEqual(self.recorder.levels(key, "year"), {"version": history.LEVELS_VERSION, "key": key, "range": "year", "slots": []})
+            self.assertEqual(self.recorder.levels(key, "year"), {"version": history.LEVELS_VERSION, "key": key, "range": "year", "slots": [], "estimated": []})
         with self.recorder.store.transaction():
             self.assertEqual(self.database.execute("select count(*) from mice").fetchone()[0], 1)
 
@@ -2370,6 +2489,171 @@ class SummaryTests(RecorderCase):
         charge = self.recorder.summary(KEY)["charge"]
         self.assertEqual([(entry["power"], entry["buckets"][0]["sessions"]) for entry in charge], [(1, 1), (2, 1)])
 
+    def largeSteps(self, session, at=1):
+        for j in range(history.LARGE_STEP_COUNT):
+            self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
+
+    def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60):
+        # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, which is 5 hours for the 40 points from 100 to 60
+        session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent)
+        self.addReadingRow(0, percent=100)
+        self.addReadingRow(3600, history.ORIGIN_ASLEEP)
+        self.addReadingRow(7200, history.ORIGIN_READ, percent=90)
+        self.addReadingRow(10800, history.ORIGIN_GAP)
+        self.addReadingRow(18000, percent=80)
+        self.addReadingRow(21600, history.ORIGIN_ASLEEP)
+        self.addReadingRow(28800, history.ORIGIN_WAKE)
+        self.addReadingRow(36000, percent=lastPercent)
+        return session
+
+    def monthDrain(self):
+        return [(month["month"], month["drain"]) for month in self.recorder.summary(KEY)["monthly"]]
+
+    def testALargeStepsMouseGetsItsUseFromAwakeTime(self):
+        self.largeSteps(self.awakeDischarge())
+        self.assertEqual(self.monthDrain(), [("2027-01", 7.5)])
+
+    def testTheOpenDischargeCountsUpToItsNewestReading(self):
+        self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
+        self.assertEqual(self.monthDrain(), [("2027-01", 7.5)])
+
+    def stepDischarge(self, percents, startAt=0):
+        # an awake discharge falling one step of 5 every hour
+        session = self.addSession(history.DISCHARGE, startAt, startAt + 3600 * (len(percents) - 1), percents[0], percents[-1])
+        for hour, percent in enumerate(percents):
+            self.addReadingRow(startAt + hour * 3600, percent=percent)
+        return session
+
+    def testALargeStepsMouseGetsItsWearFiguresFromWholeSteps(self):
+        self.largeSteps(self.stepDischarge((85, 80, 75, 70, 65)))
+        buckets = {entry["bucket"]: entry["sessions"] for entry in self.recorder.summary(KEY)["drain"]["buckets"]}
+        # 80 and 75 are whole steps in the 71 to 80 range, and 70 in the 61 to 70, while 85 and 65 weren't seen whole
+        self.assertEqual(buckets, {80: 1, 70: 1, 60: 0, 50: 0, 40: 0, 30: 0})
+
+    def testAStepAfterAReboundIsntWhole(self):
+        session = self.stepDischarge((85, 80, 75, 80, 75, 70, 65))
+        self.largeSteps(session)
+        buckets = {entry["bucket"]: entry["sessions"] for entry in self.recorder.summary(KEY)["drain"]["buckets"]}
+        self.assertEqual(buckets[70], 1)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(80, 12.0), (70, 12.0)])
+
+    def testAMouseWithSmallStepsKeepsItsDropFigures(self):
+        session = self.stepDischarge((85, 80, 75, 70, 65))
+        self.assertEqual([entry["sessions"] for entry in self.recorder.summary(KEY)["drain"]["buckets"]], [0, 0, 0, 0, 0, 0])
+
+    def chargeRises(self, power=1):
+        charge = self.addSession(history.CHARGE, 1000, 5000, 20, 90, power=power)
+        for j, (fromPercent, minutes) in enumerate(((20, 1.0), (25, 1.0), (30, 2.0), (80, 3.0), (85, 3.0))):
+            self.addStep(charge, history.CHARGE, 1001 + j, minutes, fromPercent, fromPercent + 5, power=power)
+
+    def testALargeStepsMouseCountsEachRiseTowardsItsChargingCheck(self):
+        self.largeSteps(self.addSession(history.DISCHARGE, 0, 900))
+        self.chargeRises()
+        summary = self.recorder.summary(KEY)
+        self.assertEqual([(entry["bucket"], entry["sessions"]) for entry in summary["charge"][0]["buckets"]], [(20, 1), (30, 1), (40, 0), (50, 0), (60, 0), (70, 0)])
+        self.assertEqual(summary["chargeProfile"], [[1, [[20, 1.0], [30, 2.0], [80, 3.0]]]])
+
+    def testAMouseWithSmallStepsGetsNoChargeProfile(self):
+        self.chargeRises()
+        summary = self.recorder.summary(KEY)
+        self.assertEqual([entry["sessions"] for entry in summary["charge"][0]["buckets"]], [0, 0, 0, 0, 0, 0])
+        self.assertEqual(summary["chargeProfile"], [])
+
+    def testTheOpenSummaryNamesItsPower(self):
+        self.addSession(history.CHARGE, 0, None, 20, None, power=2)
+        self.assertEqual(self.recorder.summary(KEY)["open"]["power"], 2)
+
+    def testAShortDischargeGivesNoEstimate(self):
+        self.largeSteps(self.awakeDischarge(endPercent=80, lastPercent=80))
+        self.assertEqual(self.monthDrain(), [("2027-01", None)])
+
+    def testAMouseWithSmallStepsGetsNoEstimate(self):
+        self.awakeDischarge()
+        self.assertEqual(self.monthDrain(), [("2027-01", None)])
+
+    def testAMeasuredMonthKeepsItsFigure(self):
+        session = self.awakeDischarge()
+        self.largeSteps(session)
+        for j in range(history.MONTH_DRAIN_STEPS):
+            self.addStep(session, history.DISCHARGE, 100 + j, 30.0, 75 - j, 74 - j)
+        self.assertEqual(self.monthDrain(), [("2027-01", 30.0)])
+
+    def testAMouseInFivePointStepsDrawsASmoothLine(self):
+        self.clock.now = START + 8 * 3600
+        session = self.addSession(history.DISCHARGE, 0, None, 90, None)
+        for hour, percent in enumerate((90, 85, 80, 75, 70)):
+            self.addReadingRow(hour * 3600, percent=percent)
+            self.addReadingRow(hour * 3600 + 1800, history.ORIGIN_READ, percent=percent)
+            if (hour > 0):
+                self.addStep(session, history.DISCHARGE, hour * 3600, 12.0, percent + 5, percent, unbroken=0)
+        week = [slot[1] for slot in self.recorder.levels(KEY, "week")["slots"] if slot[1] is not None]
+        day = [slot[1] for slot in self.recorder.levels(KEY, "day")["slots"] if slot[1] is not None]
+        self.assertEqual(week, [85, 75, 70, 70])
+        self.assertEqual(day, [93, 90, 88, 85, 83, 80, 78, 75, 73, 70, 70, 70, 70, 70, 70, 70])
+        month = [slot[1:3] for slot in self.recorder.levels(KEY, "month")["slots"] if slot[1] is not None]
+        self.assertEqual(month, [[70, 93]])
+        self.assertEqual(self.recorder.levels(KEY, "week")["slots"], self.recorder.summary(KEY)["recent"])
+
+    def testThreeDropsInFivesArentEnoughToSmooth(self):
+        self.clock.now = START + 8 * 3600
+        session = self.addSession(history.DISCHARGE, 0, None, 90, None)
+        for hour, percent in enumerate((90, 85, 80, 75)):
+            self.addReadingRow(hour * 3600, percent=percent)
+            if (hour > 0):
+                self.addStep(session, history.DISCHARGE, hour * 3600, 12.0, percent + 5, percent, unbroken=0)
+        day = [slot[1] for slot in self.recorder.levels(KEY, "day")["slots"] if slot[1] is not None]
+        self.assertEqual(day[:4], [90, 90, 85, 85])
+
+    def testAPaceComesOnlyFromSingleSteps(self):
+        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 70, 0), (7200, history.ORIGIN_EVENT, 60, 0)]
+        # with no single step there is no pace, so the open 60 holds its level
+        self.assertEqual(history.smoothPercents(rows), [90, 72.5, 60])
+
+    def testAnUnwatchedStretchIsFilledFromTheLevelsAroundIt(self):
+        self.clock.now = START + 8 * 3600
+        self.addReadingRow(0, percent=80)
+        self.addReadingRow(3600, history.ORIGIN_GAP)
+        self.addReadingRow(6 * 3600, percent=70)
+        day = self.recorder.levels(KEY, "day")
+        values = [slot[1] for slot in day["slots"] if slot[1] is not None]
+        self.assertEqual(values[:13], [80, 80, 79, 78, 77, 76, 75, 75, 74, 73, 72, 71, 70])
+        first = next(index for index, slot in enumerate(day["slots"]) if slot[1] is not None)
+        self.assertEqual(day["estimated"], list(range(first + 2, first + 12)))
+        summary = self.recorder.summary(KEY)
+        week = self.recorder.levels(KEY, "week")
+        self.assertEqual((week["slots"], week["estimated"]), (summary["recent"], summary["recentEstimated"]))
+        # the week's first slot after the reading holds the gap too, so its run starts from that reading
+        self.assertEqual([week["slots"][index][1] for index in week["estimated"]], [78, 75, 73])
+
+    def testALongSlotGapIsFilledToo(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        self.addReadingRow(0, percent=80)
+        self.addReadingRow(3600, history.ORIGIN_GAP)
+        self.addReadingRow(40 * 3600, percent=70)
+        month = self.recorder.levels(KEY, "month")
+        # the month's slots are twelve hours long and the 0th starts at START
+        self.assertEqual([slot[1:3] for slot in month["slots"][:4]], [[80, 80], [77, 77], [73, 73], [70, 70]])
+        self.assertEqual(month["estimated"], [1, 2])
+
+    def testAStretchWithNothingAfterItStaysEmpty(self):
+        self.clock.now = START + 8 * 3600
+        self.addReadingRow(0, percent=80)
+        self.addReadingRow(3600, history.ORIGIN_GAP)
+        day = self.recorder.levels(KEY, "day")
+        self.assertEqual([slot[1] for slot in day["slots"] if slot[1] is not None], [80, 80])
+        self.assertEqual(day["estimated"], [])
+
+    def testAMouseWithFinerStepsKeepsItsReadings(self):
+        self.clock.now = START + 8 * 3600
+        session = self.addSession(history.DISCHARGE, 0, None, 90, None)
+        for hour, percent in enumerate((90, 86, 81, 75, 70)):
+            self.addReadingRow(hour * 3600, percent=percent)
+            if (hour > 0):
+                self.addStep(session, history.DISCHARGE, hour * 3600, 12.0, percent + 1, percent, unbroken=0)
+        day = [slot[1] for slot in self.recorder.levels(KEY, "day")["slots"] if slot[1] is not None]
+        self.assertEqual(day[:9], [90, 90, 86, 86, 81, 81, 75, 75, 70])
+
     def testLargeStepsNeedsTwentyDropsOfFiveOrMore(self):
         session = self.addSession(history.DISCHARGE, 0)
         for j in range(19):
@@ -2382,7 +2666,7 @@ class SummaryTests(RecorderCase):
         session = self.addSession(history.DISCHARGE, 0)
         for j, minutes in enumerate((20.0, 30.0, 40.0)):
             self.addStep(session, history.DISCHARGE, j + 1, minutes, 95 - j, 94 - j)
-        self.assertEqual(self.recorder.summary(KEY)["open"], {"kind": history.DISCHARGE, "startAt": START, "startPercent": 80, "median": 30.0, "count": 3})
+        self.assertEqual(self.recorder.summary(KEY)["open"], {"kind": history.DISCHARGE, "startAt": START, "startPercent": 80, "power": 0, "median": 30.0, "count": 3})
 
     def testNoQueryForASummaryOrALevelsReadScansATable(self):
         self.addSession(history.DISCHARGE, 0)
@@ -2452,13 +2736,14 @@ class SummaryTests(RecorderCase):
         self.assertEqual(len(recent), 84)
         self.assertEqual((recent[0][1], recent[-1][1]), (90, 70))
 
-    def testASlotAfterAGapIsEmptyUntilTheNextReading(self):
+    def testASlotAfterAGapIsEstimatedUntilTheNextReading(self):
         self.clock.now = START + 7 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
         self.addReadingRow(3 * 60 * 60, origin=history.ORIGIN_GAP)
         self.addReadingRow(9 * 60 * 60, percent=85)
-        values = [slot[1] for slot in self.recorder.summary(KEY)["recent"]]
-        self.assertEqual(values[:6], [90, None, None, None, 85, 85])
+        summary = self.recorder.summary(KEY)
+        self.assertEqual([slot[1] for slot in summary["recent"]][:6], [90, 89, 88, 86, 85, 85])
+        self.assertEqual(summary["recentEstimated"], [1, 2, 3])
 
     def testASlotInsideAChargeIsMarkedCharged(self):
         self.clock.now = START + 7 * 24 * 60 * 60
@@ -2486,15 +2771,16 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(7 * 24 * 60 * 60 + 600, percent=70)
         self.assertEqual(self.recorder.levels(KEY, "week")["slots"], self.recorder.summary(KEY)["recent"])
 
-    def testADayStartsEmptyAfterAGapBeforeIt(self):
-        # a mouse gone since before the day began shows no level until it reads again
+    def testADayFillsAGapThatStartedBeforeIt(self):
+        # a mouse gone since before the day began is drawn from the reading before the gap to the one after
         self.clock.now = START + 48 * 60 * 60
         self.addReadingRow(60, percent=50)
         self.addReadingRow(18 * 60 * 60, origin=history.ORIGIN_GAP)
         self.addReadingRow(43 * 60 * 60, percent=70)
-        slots = self.recorder.levels(KEY, "day")["slots"]
-        self.assertEqual([slot[1] for slot in slots[:2]], [None, None])
-        self.assertEqual(slots[-1][1], 70)
+        day = self.recorder.levels(KEY, "day")
+        self.assertEqual([slot[1] for slot in day["slots"][:2]], [51, 51])
+        self.assertEqual(day["estimated"], list(range(38)))
+        self.assertEqual(day["slots"][-1][1], 70)
 
     def testTheDayHasHalfHourLevelBars(self):
         self.clock.now = START + 24 * 60 * 60
@@ -2527,13 +2813,14 @@ class SummaryTests(RecorderCase):
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertEqual([slot[3] for slot in slots[:2]], [2, 0])
 
-    def testALongSlotAfterAGapIsEmptyUntilTheNextReading(self):
+    def testALongSlotAfterAGapIsEstimatedUntilTheNextReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
         self.addReadingRow(6 * 60 * 60, origin=history.ORIGIN_GAP)
         self.addReadingRow(37 * 60 * 60, percent=85)
-        slots = self.recorder.levels(KEY, "month")["slots"]
-        self.assertEqual([slot[1:3] for slot in slots[:4]], [[90, 90], [None, None], [None, None], [85, 85]])
+        month = self.recorder.levels(KEY, "month")
+        self.assertEqual([slot[1:3] for slot in month["slots"][:4]], [[90, 90], [88, 88], [87, 87], [85, 85]])
+        self.assertEqual(month["estimated"], [1, 2])
 
     def testAllHasOneSlotPerLocalMonthSinceTheMouseWasFirstSeen(self):
         self.clock.now = START + 70 * 24 * 60 * 60

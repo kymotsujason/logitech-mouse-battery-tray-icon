@@ -1,6 +1,8 @@
+import bisect
 import contextlib
 import copy
 import json
+import math
 import os
 import sqlite3
 import statistics
@@ -40,6 +42,17 @@ HEARTBEAT_SECONDS = 5 * 60
 CLOCK_STEP_SECONDS = 2
 # the probe saw a wake's battery event come with or after its wireless status event, but only on two wakes, so a reading this close before a wake counts as part of it
 WAKE_SET_SECONDS = 2
+# a friend's PRO X Wireless woke 5 to 8 points higher after a rest and lost half of it within 6 minutes after 9 of 10 rests, while their MX Master 3S did within 22 minutes on 6 of 8 (2026-12-08), so a rise across a rest that falls back this soon was the battery recovering, not a charge
+REBOUND_SECONDS = 30 * 60
+CHARGE_RISE = 5
+# that MX Master 3S reports in steps of 5 and often woke a step higher, so a mouse whose readings have all been in fives needs two steps
+COARSE_CHARGE_RISE = 10
+COARSE_READINGS = 100
+COARSE_STEP = 5
+# a mouse whose newest drops have all gone from one five to the next reports in steps of 5, while a finer mouse's drops of a point or two can't
+COARSE_DROPS = 4
+# a coarse mouse's chart reaches this far back for the step it was already in when the range starts
+SMOOTH_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
 MILLIVOLT_STEP = 20
 REPORTS_ITSELF_AFTER_SECONDS = 60
 CLEAR_POINTS = 2
@@ -70,6 +83,9 @@ DRAIN_BUCKETS = (80, 70, 60, 50, 40, 30)
 # a rise belongs to the bucket its start falls in, 20 to 29 up to 70 to 79, and has to end at 80 or below
 CHARGE_BUCKETS = (20, 30, 40, 50, 60, 70)
 SESSION_STEPS = 3
+LARGE_SESSION_STEPS = 1
+# the newest rises a large step mouse's charge profile is built from, which is a few dozen charges of 5 point rises
+PROFILE_RISES = 500
 BASELINE_SESSIONS = 20
 WINDOW_SESSIONS = 20
 WINDOWS = 3
@@ -78,6 +94,8 @@ EARLY_BASELINE_SESSIONS = 5
 EARLY_WINDOW_SESSIONS = 5
 LARGE_STEP = 5
 LARGE_STEP_COUNT = 20
+# a large step mouse's discharge shorter than this is a few steps long, and each end can be off by most of a step
+ESTIMATE_POINTS = 30
 SESSION_DAYS = 90
 SESSION_LIMIT = 500
 SLOTS = 84
@@ -449,6 +467,12 @@ class DbWriter:
     def updateSession(self, session):
         self.db.execute("update sessions set startPercent = ?, endAt = ?, endPercent = ?, power = ?, readingCount = ?, slowCount = ?, errorCount = ? where id = ?", (session.startPercent, session.endAt, session.endPercent, session.power(), session.readingCount, session.slowCount, session.errorCount, session.id))
 
+    def deleteSession(self, sessionId):
+        self.db.execute("delete from sessions where id = ? and mouseId = ?", (sessionId, self.mouseId))
+
+    def moveSteps(self, fromSession, toSession):
+        self.db.execute("update steps set session = ? where mouseId = ? and session = ?", (toSession, self.mouseId, fromSession))
+
     def insertStep(self, kind, at, minutesPerPercent, fromPercent, toPercent, power, unbroken, sessionId):
         self.db.execute("insert into steps (mouseId, kind, at, seq, minutesPerPercent, fromPercent, toPercent, power, unbroken, session) values (?, ?, ?, (select coalesce(max(seq) + 1, 0) from steps where mouseId = ? and kind = ? and at = ?), ?, ?, ?, ?, ?, ?)", (self.mouseId, kind, at, self.mouseId, kind, at, minutesPerPercent, fromPercent, toPercent, power, int(unbroken), sessionId))
 
@@ -493,6 +517,12 @@ class NullWriter:
     def updateSession(self, session):
         pass
 
+    def deleteSession(self, sessionId):
+        pass
+
+    def moveSteps(self, fromSession, toSession):
+        pass
+
     def insertStep(self, *args):
         pass
 
@@ -518,6 +548,9 @@ class Session:
         self.fromCode = fromCode
         self.inferred = inferred
         self.lowest = None
+        # a rebound that rejoined this discharge, whose drops settle the way a new discharge's do
+        self.settleAt = None
+        self.settleElapsed = None
 
     def power(self):
         if (not self.powers):
@@ -557,6 +590,19 @@ class Step:
             self.power = power
 
 
+class Rebound:
+    def __init__(self, ended, chargeId, sessionId, row, rise):
+        # the discharge the rise ended, which goes on if the rise falls back
+        self.ended = ended
+        self.chargeId = chargeId
+        # the discharge the rise started, which only a rise still open can rejoin
+        self.sessionId = sessionId
+        self.at = row.at
+        self.elapsed = row.elapsed
+        self.percent = row.percent
+        self.rise = rise
+
+
 class Track:
     def __init__(self, wakeSupport=False, reportsItselfSince=None):
         self.wakeSupport = wakeSupport
@@ -574,6 +620,10 @@ class Track:
         self.step = None
         self.rises = 0
         self.lastPower = None
+        # no reading off a multiple of 5 yet, so the mouse may report in steps of 5
+        self.coarse = True
+        # a rise across a rest saved as a charge that can still turn out to be a rebound
+        self.rebound = None
 
     def copy(self):
         twin = copy.copy(self)
@@ -582,6 +632,10 @@ class Track:
             twin.session.powers = Counter(self.session.powers)
         if (self.step is not None):
             twin.step = copy.copy(self.step)
+        if (self.rebound is not None):
+            twin.rebound = copy.copy(self.rebound)
+            twin.rebound.ended = copy.copy(self.rebound.ended)
+            twin.rebound.ended.powers = Counter(self.rebound.ended.powers)
         return twin
 
     def shift(self, since, moved):
@@ -597,8 +651,15 @@ class Track:
             self.session.startAt = follow(self.session.startAt)
             self.session.lastAt = follow(self.session.lastAt)
             self.session.endAt = follow(self.session.endAt)
+            self.session.settleAt = follow(self.session.settleAt)
         if (self.step is not None):
             self.step.startAt = follow(self.step.startAt)
+        if (self.rebound is not None):
+            self.rebound.at = follow(self.rebound.at)
+            ended = self.rebound.ended
+            ended.startAt = follow(ended.startAt)
+            ended.lastAt = follow(ended.lastAt)
+            ended.endAt = follow(ended.endAt)
 
     def applyMarker(self, row, writer):
         writer.insertReading(row)
@@ -623,7 +684,10 @@ class Track:
         writer.insertReading(row)
         previous = self.last
         boundary = self.boundary
+        if (row.percent is not None and row.percent % 5 != 0):
+            self.coarse = False
         self.updateReportsItself(row, previous, writer)
+        self.checkRebound(row, writer)
         session = self.session
         if (session is None):
             self.startSession(row, previous, boundary, writer, CHARGE if row.charging in CHARGING_CODES else DISCHARGE, fromCode=row.charging in CHARGING_CODES)
@@ -635,12 +699,14 @@ class Track:
                 # a charging code wins over the rise rules, so no inferred charge is saved and this one starts normally
                 self.endSession(writer)
                 self.startSession(row, previous, boundary, writer, CHARGE, fromCode=True)
-            elif (boundary and rise is not None and rise >= 5):
+            elif (boundary and rise is not None and rise >= (COARSE_CHARGE_RISE if self.coarse else CHARGE_RISE)):
                 # a charge done while the mouse slept or the service was down shows only its two ends
+                ended = session
                 self.endSession(writer)
-                if (guessesCharges):
-                    self.saveChargeAcross(previous, row, writer)
+                chargeId = self.saveChargeAcross(previous, row, writer) if guessesCharges else None
                 self.startSession(row, previous, boundary, writer, DISCHARGE)
+                if (guessesCharges):
+                    self.rebound = Rebound(ended, chargeId, self.session.id, row, rise)
             elif (not boundary and guessesCharges and self.risesToCharge(rise)):
                 self.endSession(writer)
                 self.startSession(row, previous, boundary, writer, CHARGE, inferred=True)
@@ -704,7 +770,46 @@ class Track:
         session = Session(CHARGE, previous, inferred=True)
         session.endAt = row.at
         session.endPercent = row.percent
-        writer.insertSession(session)
+        return writer.insertSession(session)
+
+    def checkRebound(self, row, writer):
+        rebound = self.rebound
+        if (rebound is None or row.percent is None):
+            return
+        if (self.session is None or self.session.id != rebound.sessionId or row.charging in CHARGING_CODES):
+            self.rebound = None
+            return
+        seconds = secondsBetween(rebound.at, rebound.elapsed, row.at, row.elapsed)
+        if (seconds < 0 or seconds > REBOUND_SECONDS):
+            self.rebound = None
+            return
+        if (rebound.percent - row.percent >= (rebound.rise + 1) // 2):
+            self.rejoin(rebound, writer)
+
+    def rejoin(self, rebound, writer):
+        # the rise was the battery recovering from its rest, so the discharge it ended goes on and the charge across the rest goes away
+        ended = rebound.ended
+        current = self.session
+        ended.endAt = None
+        ended.endPercent = None
+        ended.readingCount += current.readingCount
+        ended.slowCount += current.slowCount
+        ended.errorCount += current.errorCount
+        ended.powers.update(current.powers)
+        ended.lastAt = current.lastAt
+        ended.lastPercent = current.lastPercent
+        if (current.lowest is not None):
+            ended.lowest = current.lowest if ended.lowest is None else min(ended.lowest, current.lowest)
+        # the steps the rise's own discharge began were judged against its lowest alone, so the measure wait counts again from the rise, which covers them while REBOUND_SECONDS is no longer than DISCHARGE_MEASURE_SECONDS
+        ended.settleAt = rebound.at
+        ended.settleElapsed = rebound.elapsed
+        writer.updateSession(ended)
+        writer.moveSteps(current.id, ended.id)
+        writer.deleteSession(current.id)
+        if (rebound.chargeId is not None):
+            writer.deleteSession(rebound.chargeId)
+        self.session = ended
+        self.rebound = None
 
     def endSession(self, writer):
         session = self.session
@@ -753,6 +858,8 @@ class Track:
             return
         whole = step.live and not step.broken
         sinceStart = secondsBetween(session.startAt, session.startElapsed, step.startAt, step.startElapsed)
+        if (moved < 0 and session.settleAt is not None):
+            sinceStart = min(sinceStart, secondsBetween(session.settleAt, session.settleElapsed, step.startAt, step.startElapsed))
         if (moved < 0):
             newLow = step.lowestBefore is None or step.startPercent < step.lowestBefore
             # a discharge's first minutes can count down from a full reading and then fall fast while the level settles, so those steps aren't measured
@@ -1331,6 +1438,8 @@ class Recorder(QObject):
                 power = db.execute("select power from readings where mouseId = ? and power is not null order by at desc, seq desc limit 1", (entry.mouseId,)).fetchone()
                 track.lastPower = None if power is None else power[0]
             track.session = self.loadOpenSession(db, entry.mouseId, saved, int(self.clock()), self.bootNow())
+            # the newest readings are enough to tell, and reading them all would scan a coarse mouse's whole history at every load
+            track.coarse = all(percent % COARSE_STEP == 0 for percent in newestPercents(db, entry.mouseId))
             # a step during this run moves only rows it saves, so nothing older than the newest date saved before it
             entry.runSince = None
             entry.runAfter = db.execute("select max(at) from readings where mouseId = ?", (entry.mouseId,)).fetchone()[0]
@@ -1503,7 +1612,7 @@ def monthOf(at):
     return "%04d-%02d" % (moment.tm_year, moment.tm_mon)
 
 
-def bucketEntries(rows, bucketOf, buckets):
+def bucketEntries(rows, bucketOf, buckets, sessionSteps=SESSION_STEPS):
     # one figure per session and bucket, the median of its steps there, kept in the order the sessions came
     perBucket = {bucket: {} for bucket in buckets}
     for sessionId, fromPercent, minutes in rows:
@@ -1511,7 +1620,7 @@ def bucketEntries(rows, bucketOf, buckets):
         if (bucket is None):
             continue
         perBucket[bucket].setdefault(sessionId, []).append(minutes)
-    return [bucketEntry(bucket, [statistics.median(values) for values in perBucket[bucket].values() if len(values) >= SESSION_STEPS]) for bucket in buckets]
+    return [bucketEntry(bucket, [statistics.median(values) for values in perBucket[bucket].values() if len(values) >= sessionSteps]) for bucket in buckets]
 
 
 def baselineAndWindows(figures, baselineSessions, windowSessions):
@@ -1530,7 +1639,7 @@ def bucketEntry(bucket, figures):
 
 
 def emptyHistory(key):
-    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": []}
+    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "chargeProfile": []}
 
 
 def readSummary(db, entry, key, now):
@@ -1561,26 +1670,43 @@ def readSummary(db, entry, key, now):
     for power, sessionId, fromPercent, minutes in rises:
         if (power not in powers):
             powers.append(power)
-    summary["charge"] = [{"power": power, "buckets": bucketEntries([(sessionId, fromPercent, minutes) for rowPower, sessionId, fromPercent, minutes in rises if rowPower == power], chargeBucket, CHARGE_BUCKETS)} for power in powers]
+    # each rise of a large step mouse is 5 points on its own, so one in a range is a charge's figure there, the same as its drops
+    sessionSteps = LARGE_SESSION_STEPS if summary["drain"]["largeSteps"] else SESSION_STEPS
+    summary["charge"] = [{"power": power, "buckets": bucketEntries([(sessionId, fromPercent, minutes) for rowPower, sessionId, fromPercent, minutes in rises if rowPower == power], chargeBucket, CHARGE_BUCKETS, sessionSteps)} for power in powers]
+    if (summary["drain"]["largeSteps"]):
+        summary["chargeProfile"] = chargeProfile(db, mouseId)
     # sessions are numbered in the order they were saved, which their dates lose once a reboot sets the clock back behind them
     lastCharge = db.execute("select " + ", ".join(SESSION_COLUMNS) + " from sessions where mouseId = ? and kind = 1 order by id desc limit 1", (mouseId,)).fetchone()
     summary["lastCharge"] = None if lastCharge is None else dict(zip(SESSION_COLUMNS, lastCharge))
     summary["lastError"] = db.execute("select max(at) from readings where mouseId = ? and charging = ?", (mouseId, hidpp.CHARGING_ERROR)).fetchone()[0]
     summary["monthly"] = monthlySummary(db, mouseId)
+    if (summary["drain"]["largeSteps"]):
+        estimates, stepDrops = largeStepFigures(db, mouseId)
+        addDischargeEstimates(summary["monthly"], estimates)
+        # each whole step is 5 points on its own, so one in a range is a session's figure there
+        summary["drain"]["buckets"] = bucketEntries(stepDrops, drainBucket, DRAIN_BUCKETS, LARGE_SESSION_STEPS)
     sessions = db.execute("select " + ", ".join(SESSION_COLUMNS) + " from sessions where mouseId = ? and startAt >= ? order by startAt desc, id desc limit ?", (mouseId, int(now) - SESSION_DAYS * 24 * 60 * 60, SESSION_LIMIT)).fetchall()
     summary["sessions"] = [list(row) for row in reversed(sessions)]
-    summary["recent"] = recentSlots(db, mouseId, int(now))
+    summary["recent"], summary["recentEstimated"] = recentSlots(db, mouseId, int(now), coarse=isCoarse(db, mouseId))
     return summary
 
 
+def chargeProfile(db, mouseId):
+    # a large step mouse's level jumps several steps in its first minutes on a charger and then fills more slowly near the top, so its time to full adds up its past pace in each range instead of using the charge's own first rises
+    paces = {}
+    for power, fromPercent, minutes in db.execute("select sessions.power, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 order by steps.at desc, steps.seq desc limit ?", (mouseId, PROFILE_RISES)):
+        paces.setdefault(power, {}).setdefault(fromPercent // 10 * 10, []).append(minutes)
+    return [[power, [[start, statistics.median(values)] for start, values in sorted(ranges.items())]] for power, ranges in sorted(paces.items(), key=lambda item: (item[0] is None, item[0] or 0))]
+
+
 def openSummary(db, mouseId):
-    found = db.execute("select id, kind, startAt, startPercent from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
+    found = db.execute("select id, kind, startAt, startPercent, power from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
     if (found is None):
         return None
-    sessionId, kind, startAt, startPercent = found
+    sessionId, kind, startAt, startPercent, power = found
     # time left and time to full use the open session's steps at any level, found by the session alone, since a reboot that sets the clock back dates some before its start
     values = [minutes for (minutes,) in db.execute("select minutesPerPercent from steps where mouseId = ? and kind = ? and session = ? and unbroken = 1", (mouseId, kind, sessionId))]
-    return {"kind": kind, "startAt": startAt, "startPercent": startPercent, "median": statistics.median(values) if values else None, "count": len(values)}
+    return {"kind": kind, "startAt": startAt, "startPercent": startPercent, "power": power, "median": statistics.median(values) if values else None, "count": len(values)}
 
 
 def monthlySummary(db, mouseId):
@@ -1605,21 +1731,139 @@ def monthlySummary(db, mouseId):
     return result
 
 
+def awakeSeconds(rows, endAt):
+    # a mouse is awake from a reading or a wake until it's seen asleep or nothing watched it
+    total = 0
+    since = None
+    for at, origin, percent in rows:
+        if (origin in (ORIGIN_ASLEEP, ORIGIN_GAP)):
+            if (since is not None):
+                total += max(0, at - since)
+            since = None
+        elif (since is None):
+            since = at
+    if (since is not None):
+        total += max(0, endAt - since)
+    return total
+
+
+def largeStepFigures(db, mouseId):
+    # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake over the points it used, and its wear check from whole steps, the time awake between falling into a step and out of it
+    rows = db.execute("select at, origin, percent, charging from readings where mouseId = ? order by at, seq", (mouseId,)).fetchall()
+    times = [row[0] for row in rows]
+    months = {}
+    drops = []
+    for sessionId, startAt, endAt, startPercent, endPercent in db.execute("select id, startAt, endAt, startPercent, endPercent from sessions where mouseId = ? and kind = ? and startPercent is not null order by id", (mouseId, DISCHARGE)):
+        inside = rows[bisect.bisect_left(times, startAt):len(rows) if endAt is None else bisect.bisect_right(times, endAt)]
+        awakeTotals, runs = stepRuns(inside)
+        for run in runs:
+            seconds = awakeTotals[run["end"]] - awakeTotals[run["start"]] if run["single"] else 0
+            if (seconds > 0):
+                drops.append((sessionId, run["percent"], seconds / 60 / COARSE_STEP))
+        if (endAt is None):
+            # the open discharge runs to its newest reading
+            newest = [(at, percent) for at, origin, percent, charging in inside if origin in READING_ORIGINS and percent is not None]
+            if (not newest):
+                continue
+            endAt, endPercent = newest[-1]
+        if (endPercent is None or startPercent - endPercent < ESTIMATE_POINTS):
+            continue
+        awake = awakeSeconds([(at, origin, percent) for at, origin, percent, charging in inside], endAt)
+        if (awake <= 0):
+            continue
+        totals = months.setdefault(monthOf(endAt), [0, 0])
+        totals[0] += awake
+        totals[1] += startPercent - endPercent
+    return {month: seconds / 60 / used for month, (seconds, used) in months.items()}, drops
+
+
+def addDischargeEstimates(monthly, estimates):
+    # a month with measured drops keeps its figure, and one with only an estimate gets that
+    byMonth = {entry["month"]: entry for entry in monthly}
+    for month, minutes in estimates.items():
+        entry = byMonth.get(month)
+        if (entry is None):
+            entry = {"month": month, "drain": None, "charge": [], "drained": 0, "sessions": 0}
+            monthly.append(entry)
+        if (entry["drain"] is None):
+            entry["drain"] = minutes
+    monthly.sort(key=lambda entry: entry["month"])
+
+
 def readLevels(db, key, rangeName, now):
-    levels = {"version": LEVELS_VERSION, "key": key, "range": rangeName, "slots": []}
+    # estimated lists the slots filled in across a stretch nothing watched, in a field of its own so a window from before it still reads the slots
+    levels = {"version": LEVELS_VERSION, "key": key, "range": rangeName, "slots": [], "estimated": []}
     found = db.execute("select id, firstSeen from mice where key = ?", (key,)).fetchone()
     if (found is None):
         return levels
     mouseId, firstSeen = found
     count, seconds = LEVEL_RANGES[rangeName]
     now = int(now)
+    coarse = isCoarse(db, mouseId)
     if (rangeName not in SPAN_RANGES):
-        levels["slots"] = recentSlots(db, mouseId, now, count, seconds)
+        levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse)
+        return levels
+    if (rangeName == "month" and coarse):
+        levels["slots"] = smoothSpanSlots(db, mouseId, [(now - (count - slot) * seconds, now - (count - slot - 1) * seconds) for slot in range(count)])
     elif (seconds is None):
         levels["slots"] = spanSlots(db, mouseId, monthEdges(firstSeen, now)[-count:])
     else:
         levels["slots"] = spanSlots(db, mouseId, [(now - (count - slot) * seconds, now - (count - slot - 1) * seconds) for slot in range(count)])
+    levels["estimated"] = fillSpanGaps(levels["slots"])
     return levels
+
+
+def blend(start, end, share):
+    if (start is None or end is None):
+        return None
+    return math.floor(start + (end - start) * share + 0.5)
+
+
+def emptyRuns(slots, isEmpty):
+    # each run of empty slots with a known slot after it, as its first index and the index of that known slot
+    index = 0
+    while (index < len(slots)):
+        if (not isEmpty(slots[index])):
+            index += 1
+            continue
+        end = index
+        while (end < len(slots) and isEmpty(slots[end])):
+            end += 1
+        if (end < len(slots)):
+            yield index, end
+        index = end
+
+
+def fillRecentGaps(slots, seen):
+    # nothing watched the mouse over an empty run, mostly while the computer was off, so its level is drawn as a straight line from the last reading before to the first after
+    estimated = []
+    for first, after in emptyRuns(slots, lambda slot: slot[1:4] == [None, None, None]):
+        # the slots before the mouse's first reading are empty too, and stay so
+        first = next((index for index in range(first, after) if seen[index] is not None), after)
+        if (first == after):
+            continue
+        start = seen[first]
+        end = slots[after][1:4]
+        for index in range(first, after):
+            share = (index - first + 1) / (after - first + 1)
+            slots[index][1:4] = [blend(start[0], end[0], share), start[1], blend(start[2], end[2], share)]
+            estimated.append(index)
+    return estimated
+
+
+def fillSpanGaps(slots):
+    estimated = []
+    for first, after in emptyRuns(slots, lambda slot: slot[1] is None):
+        if (first == 0):
+            continue
+        # the lowest level before the run is where it was left, and the highest after it is where it was found
+        start = slots[first - 1][1]
+        end = slots[after][2]
+        for index in range(first, after):
+            value = blend(start, end, (index - first + 1) / (after - first + 1))
+            slots[index][1:3] = [value, value]
+            estimated.append(index)
+    return estimated
 
 
 def monthEdges(firstSeen, now):
@@ -1656,14 +1900,131 @@ def spanSlots(db, mouseId, edges):
     return slots
 
 
-def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS):
+def newestPercents(db, mouseId):
+    # the newest readings are enough to tell, and reading them all would scan a coarse mouse's whole history
+    return [percent for (percent,) in db.execute("select percent from readings where mouseId = ? and percent is not null order by at desc, seq desc limit ?", (mouseId, COARSE_READINGS))]
+
+
+def isCoarse(db, mouseId):
+    # a polled mouse holds one level for hundreds of readings, so its drops tell what it is
+    drops = db.execute("select fromPercent, toPercent from steps where mouseId = ? and kind = ? order by at desc, seq desc limit ?", (mouseId, DISCHARGE, COARSE_DROPS)).fetchall()
+    return len(drops) == COARSE_DROPS and all(fromPercent % COARSE_STEP == 0 and toPercent % COARSE_STEP == 0 for fromPercent, toPercent in drops)
+
+
+def stepRuns(rows):
+    # each reading's running total of seconds awake, and the runs of readings that held one level
+    awake = []
+    total = 0
+    since = None
+    for at, origin, percent, charging in rows:
+        if (since is not None):
+            total += max(0, at - since)
+            since = at
+        awake.append(total)
+        if (origin in (ORIGIN_ASLEEP, ORIGIN_GAP)):
+            since = None
+        elif (since is None):
+            since = at
+    points = [(index, percent, charging) for index, (at, origin, percent, charging) in enumerate(rows) if origin in READING_ORIGINS and percent is not None]
+    runs = []
+    for index, percent, charging in points:
+        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+            continue
+        runs.append({"start": index, "percent": percent, "charging": bool(charging)})
+    for position, run in enumerate(runs):
+        before = runs[position - 1] if position > 0 else None
+        after = runs[position + 1] if position + 1 < len(runs) else None
+        run["end"] = None if after is None else after["start"]
+        fall = lambda higher, lower: 0 if higher is None or lower is None or higher["charging"] or lower["charging"] else higher["percent"] - lower["percent"]
+        run["entered"] = fall(before, run) > 0
+        run["left"] = fall(run, after) > 0
+        run["rose"] = fall(before, run) < 0
+        # a step fallen into from a rebound started partway down, so only one fallen into from a step that was itself fallen into measures a whole step
+        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"]
+    return awake, runs
+
+
+def smoothPercents(rows):
+    # a mouse that reports in steps of 5 holds each one for hours, so its line is drawn falling through the step over the time it was awake, with the step's middle at the reported level
+    half = COARSE_STEP / 2
+    awake, runs = stepRuns(rows)
+    # the pace comes from whole steps, each the time between falling into it and out of it, while a larger fall means steps went by unseen
+    paces = [(awake[run["end"]] - awake[run["start"]]) / COARSE_STEP for run in runs if run["single"] and awake[run["end"]] > awake[run["start"]]]
+    pace = statistics.median(paces) if paces else None
+    result = [None] * len(rows)
+    for position, run in enumerate(runs):
+        last = run["end"] if run["end"] is not None else len(rows)
+        top = run["percent"] + half
+        bottom = run["percent"] - half
+        for index in range(run["start"], last):
+            percent = rows[index][2]
+            if (rows[index][1] not in READING_ORIGINS or percent is None):
+                continue
+            if (run["charging"]):
+                value = percent
+            elif (run["entered"] and run["left"] and awake[run["end"]] > awake[run["start"]]):
+                value = top - COARSE_STEP * (awake[index] - awake[run["start"]]) / (awake[run["end"]] - awake[run["start"]])
+            elif (run["entered"] and pace is not None):
+                value = max(bottom, top - (awake[index] - awake[run["start"]]) / pace)
+            elif (run["left"] and pace is not None):
+                value = min(top, bottom + (awake[run["end"]] - awake[index]) / pace)
+            else:
+                value = percent
+            result[index] = min(100, max(0, value))
+    return result
+
+
+def smoothRows(db, mouseId, start, end):
+    rows = db.execute("select at, origin, percent, level, millivolts, charging from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, end)).fetchall()
+    smoothed = smoothPercents([(at, origin, percent, charging) for at, origin, percent, level, millivolts, charging in rows])
+    # a whole number keeps the chart's readout the same as for any other mouse
+    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts) for (at, origin, percent, level, millivolts, charging), value in zip(rows, smoothed)]
+
+
+def smoothSpanSlots(db, mouseId, edges):
+    start = edges[0][0] - SMOOTH_LOOKBACK_SECONDS
+    before = db.execute("select origin, percent from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start)).fetchone()
+    rows = smoothRows(db, mouseId, start, edges[-1][1])
+    carried = None if before is None or before[0] == ORIGIN_GAP else before[1]
+    slots = []
+    index = 0
+    for slot, (slotStart, end) in enumerate(edges):
+        limit = end + 1 if slot == len(edges) - 1 else end
+        while (index < len(rows) and rows[index][0] < slotStart):
+            if (rows[index][1] == ORIGIN_GAP):
+                carried = None
+            elif (rows[index][1] in READING_ORIGINS):
+                carried = rows[index][2]
+            index += 1
+        values = [] if carried is None else [carried]
+        while (index < len(rows) and rows[index][0] < limit):
+            if (rows[index][1] == ORIGIN_GAP):
+                carried = None
+            elif (rows[index][1] in READING_ORIGINS):
+                carried = rows[index][2]
+                values.append(carried)
+            index += 1
+        charges = db.execute("select count(*) from sessions where mouseId = ? and kind = ? and startAt >= ? and startAt < ?", (mouseId, CHARGE, slotStart, limit)).fetchone()[0]
+        slots.append([end, min(values), max(values), charges] if values else [end, None, None, charges])
+    return slots
+
+
+def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False):
     start = now - count * seconds
+    first = start - SMOOTH_LOOKBACK_SECONDS if coarse else start
     # a gap before the window means nothing is known at its start, the same as a gap inside it
-    before = db.execute("select origin, percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start)).fetchone()
-    rows = db.execute("select at, origin, percent, level, millivolts from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
+    before = db.execute("select origin, percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
+    if (coarse):
+        rows = smoothRows(db, mouseId, first, now)
+    else:
+        rows = db.execute("select at, origin, percent, level, millivolts from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
     charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
+    # the last level read, even across a gap, which is where a stretch nothing watched starts from
+    reading = db.execute("select percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 5) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
+    lastRead = None if reading is None else tuple(reading)
     slots = []
+    seen = []
     index = 0
     for slot in range(count):
         slotStart = start + slot * seconds
@@ -1677,11 +2038,13 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS):
                 level = None
             elif (origin in READING_ORIGINS):
                 level = (percent, levelName, millivolts)
+                lastRead = level
             index += 1
         charged = any(chargeStart < limit and chargeEnd > slotStart for chargeStart, chargeEnd in charges)
+        seen.append(lastRead)
         if (level is None):
             slots.append([slotEnd, None, None, None, charged])
         else:
             slots.append([slotEnd, level[0], level[1], level[2], charged])
-    return slots
+    return slots, fillRecentGaps(slots, seen)
 

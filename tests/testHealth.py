@@ -131,8 +131,6 @@ class LineTests(unittest.TestCase):
 
     def testNoUseLineAfterAMessageSayingDrainCantBeMeasured(self):
         monthly = [{"month": "2026-10", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}]
-        large = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True})
-        self.assertEqual(self.lines(large)[0], [(health.LEARNING, health.LARGE_STEPS_TEXT)])
         unseen = summary(monthly=monthly, wakesVisible=False)
         self.assertEqual(self.lines(unseen)[0], [(health.LEARNING, health.WAKES_UNSEEN_TEXT)])
         noWakes = summary(monthly=monthly, wakeSupport=False)
@@ -202,14 +200,24 @@ class LineTests(unittest.TestCase):
         self.assertEqual([kind for kind, text in lines], [health.GOOD, health.LEARNING])
         self.assertEqual((lines[1][1], symbol), (health.NO_WAKES_TEXT, health.SYMBOL_CHECK))
 
+    def testALargeStepsMouseShowsItsEstimatedUse(self):
+        monthly = [{"month": "2026-10", "drain": 25.0, "charge": [], "drained": 0, "sessions": 1}]
+        large = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True})
+        self.assertEqual(self.lines(large)[0], [(health.INFO, "A full charge gives about 42 hours of use."), (health.LEARNING, "This mouse reports its level in large steps, so its figures are estimates. The wear check starts after a few more charges.")])
+
+    def testALargeStepsMouseCountsTowardsItsWearCheck(self):
+        large = summary(drain={"buckets": [bucket(top, sessions=3) for top in (80, 70, 60, 50, 40, 30)], "largeSteps": True})
+        self.assertEqual(self.lines(large)[0], [(health.LEARNING, "This mouse reports its level in large steps, so its figures are estimates. The first wear check needs about 9 more charges.")])
+
+    def testALargeStepsMouseGetsAVerdictLikeAnyOther(self):
+        value = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (24.0, 24.0, 24.0)), "largeSteps": True})
+        self.assertEqual(self.lines(value)[0][0][0], health.DRAIN)
+
     def testTheCapabilityMessagesComeInTheirOrder(self):
         rough = hidpp.BatteryReading(None, 0, level="good")
         voltage = hidpp.BatteryReading(None, 0, millivolts=3850)
         self.assertEqual(self.lines(summary(wakeSupport=False), rough)[0], [(health.LEARNING, health.ROUGH_TEXT)])
         self.assertEqual(self.lines(summary(wakeSupport=False), voltage)[0], [(health.LEARNING, health.VOLTAGE_TEXT)])
-        large = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True})
-        self.assertEqual(self.lines(large)[0], [(health.LEARNING, health.LARGE_STEPS_TEXT)])
-
     def testAUPowerMouseNotYetSeenSleepingIsToldWhenDrainStarts(self):
         self.assertEqual(health.UPOWER_NO_SLEEP_TEXT, "Tracking has started. Drain is measured once this mouse has been seen falling asleep and waking up, and charging speed already is.")
         upowerValue = summary(wakeSupport=False, source=history.SOURCE_UPOWER)
@@ -236,9 +244,9 @@ class LineTests(unittest.TestCase):
         value = summary(wakeSupport=False, wakesVisible=False)
         self.assertEqual(self.lines(value), ([(health.LEARNING, health.WAKES_UNSEEN_TEXT)], health.SYMBOL_CLOCK))
 
-    def testALargeStepsMouseKeepsItsLineWhileWakesAreUnseen(self):
+    def testALargeStepsMouseSaysItsWakesArentVisible(self):
         value = summary(wakesVisible=False, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True})
-        self.assertEqual(self.lines(value), ([(health.LEARNING, health.LARGE_STEPS_TEXT)], health.SYMBOL_CLOCK))
+        self.assertEqual(self.lines(value), ([(health.LEARNING, health.WAKES_UNSEEN_TEXT)], health.SYMBOL_CLOCK))
 
     def testNoMoreThanThreeLines(self):
         value = summary(lastError=NOW, drain={"buckets": readyBuckets((80, 70, 60), 30.0, (24.0, 24.0, 24.0)), "largeSteps": False}, charge=[{"power": 2, "buckets": readyBuckets((20, 30, 40), 0.5, (0.6, 0.6, 0.6))}])
@@ -320,6 +328,23 @@ class FigureTests(unittest.TestCase):
         value = summary(open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.4, "count": 3})
         self.assertEqual(health.assess(value, reading(45, hidpp.CHARGING_CHARGING), NOW).timeToFull, 22.0)
         self.assertIsNone(health.assess(value, reading(45, 0), NOW).timeToFull)
+
+    def testALargeStepsMouseGetsTimeLeftFromItsUseEstimate(self):
+        monthly = [{"month": "2026-10", "drain": 30.0, "charge": [], "drained": 0, "sessions": 1}]
+        value = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": None, "count": 0})
+        self.assertEqual(health.assess(value, reading(40), NOW).timeLeft, 1200.0)
+        self.assertIsNone(health.assess(value, reading(40, hidpp.CHARGING_CHARGING), NOW).timeLeft)
+        # a small step mouse still waits for its own drops
+        value["drain"]["largeSteps"] = False
+        self.assertIsNone(health.assess(value, reading(40), NOW).timeLeft)
+
+    def testALargeStepsMouseGetsTimeToFullFromItsPastCharges(self):
+        value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.2, "count": 4, "power": 1}, chargeProfile=[[1, [[70, 1.0], [80, 3.0]]]])
+        # 75 to 79 at a minute a point, then 80 to 99 at 3, the 90s taking the nearest range's figure
+        self.assertEqual(health.assess(value, reading(75, hidpp.CHARGING_CHARGING), NOW).timeToFull, 65.0)
+        # with no past charges on that power it falls back on the charge's own rises
+        value["chargeProfile"] = [[2, [[70, 1.0]]]]
+        self.assertEqual(health.assess(value, reading(75, hidpp.CHARGING_CHARGING), NOW).timeToFull, 5.0)
 
     def testTheStatusSuffixReadsAsASentence(self):
         self.assertEqual(health.statusSuffix(health.Health(timeLeft=840)), ", about 14 hours left")
