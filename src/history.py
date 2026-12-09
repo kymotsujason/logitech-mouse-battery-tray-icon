@@ -19,7 +19,7 @@ FILE_NAME = "history.sqlite3"
 # corruption found during a run leaves this beside the database, so the next start runs the full check, since quick_check doesn't compare indexes with their tables
 INTEGRITY_FLAG = "history.check-integrity"
 SCHEMA_VERSION = 1
-# raise this when a release changes how sessions or steps are worked out from the readings, so a history saved under the old rules is worked out again at its next open
+# raise this when a release changes how sessions or steps are worked out from the readings, so a history saved under the old rules is brought up to the new ones at its next open, which rebuildMouse does by editing the saved sessions, so it has to learn each new change
 RULES_VERSION = 1
 REBUILD_BACKUP = FILE_NAME + ".before-rebuild"
 OPEN_RETRY_SECONDS = 600
@@ -421,12 +421,15 @@ class Store:
         # a transaction of its own after the catch up, so a rebuild that fails only waits until the history opens again, while it opens and keeps saving
         if (not self.backUp()):
             return
-        kept = 0
+        removed = 0
+        unchecked = []
         try:
             with self.transaction():
-                for mouseId, wakeSupport, reportsItselfSince in self.db.execute("select id, wakeSupport, reportsItselfSince from mice").fetchall():
-                    if (not rebuildMouse(self.db, mouseId, wakeSupport, reportsItselfSince)):
-                        kept += 1
+                for mouseId, key in self.db.execute("select id, key from mice").fetchall():
+                    taken, left = rebuildMouse(self.db, mouseId)
+                    removed += taken
+                    if (left):
+                        unchecked.append(hidpp.escapedText(key) + " (" + str(left) + (" charge" if left == 1 else " charges") + ")")
                 self.db.execute("insert or replace into rules (id, version) values (0, ?)", (RULES_VERSION,))
         except sqlite3.Error as error:
             if (isCorruption(error)):
@@ -437,10 +440,9 @@ class Store:
             self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the history opens again")
             return
         self.rebuilds += 1
-        if (kept):
-            self.say("The history's charges and drops were worked out again under this version's rules, except for " + str(kept) + (" mouse" if kept == 1 else " mice") + " whose saved readings don't show everything the live rules went by, which " + ("was" if kept == 1 else "were") + " left as it was, and the history before that was kept as " + REBUILD_BACKUP)
-        else:
-            self.say("The history's charges and drops were worked out again under this version's rules, and the history before that was kept as " + REBUILD_BACKUP)
+        self.say("The history's charges were worked out again under this version's rules, which took out " + str(removed) + (" charge" if removed == 1 else " charges") + " saved across a rest, and the history before that was kept as " + REBUILD_BACKUP)
+        if (unchecked):
+            self.say("Some charges saved across a rest were left as they were, since their rows don't line up with the sessions around them, such as after the clock was set back, on " + ("mouse " if len(unchecked) == 1 else "mice ") + ", ".join(unchecked))
 
     def recover(self, now):
         # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file
@@ -578,57 +580,109 @@ class DbWriter:
         self.db.execute("update tracks set newestAt = newestAt + ? where mouseId = ? and newestAt >= ?", (moved, self.mouseId, since))
 
 
-class RebuildWriter(DbWriter):
-    # the readings are already saved, and the reports on its own flag stays as the live rules set it, since a rebuild can't know whether the receiver saw wakes at the time
-    def insertReading(self, row):
-        pass
+class SavedSession:
+    def __init__(self, found):
+        self.id, self.kind, self.startAt, self.endAt, self.startPercent, self.endPercent, self.readingCount, self.slowCount, self.errorCount, self.inferred = found
+        # a merge fills these from the readings the first time it needs them
+        self.powers = None
+        self.lowest = None
 
-    def updateReportsItself(self, since):
-        pass
+
+def rebuildMouse(db, mouseId):
+    # the readings don't keep everything the live rules went by, such as whether wakes could be seen or the order rows came in after the clock was set back, so the saved sessions stay as they are apart from the charges across a rest the current rules don't save
+    sessions = [SavedSession(found) for found in db.execute("select id, kind, startAt, endAt, startPercent, endPercent, readingCount, slowCount, errorCount, inferred from sessions where mouseId = ? order by id", (mouseId,)).fetchall()]
+    # a discharge merged into the one before it hands that one on to the charge after it
+    into = {}
+    removed = 0
+    unchecked = 0
+    for index, charge in enumerate(sessions):
+        if (charge.kind != CHARGE or not charge.inferred or charge.readingCount):
+            continue
+        verdict = acrossRestVerdict(db, mouseId, sessions, index)
+        if (verdict is None):
+            unchecked += 1
+            continue
+        if (not verdict):
+            continue
+        ended = sessions[index - 1]
+        while (ended.id in into):
+            ended = into[ended.id]
+        mergeDischarges(db, mouseId, ended, sessions[index + 1], charge)
+        into[sessions[index + 1].id] = ended
+        removed += 1
+    return removed, unchecked
 
 
-def rebuildMouse(db, mouseId, wakeSupport, reportsItselfSince):
-    # the live rules also went by what the readings don't keep, such as whether wakes could be seen and the order rows came in after a clock was set back, so the rows saved live limit what a replay may change
-    charges = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ?", (mouseId, CHARGE)).fetchall())
-    # the only charges the current rules drop are ones saved across a rest, which hold no readings of their own
-    acrossRests = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ? and inferred = 1 and readingCount = 0", (mouseId, CHARGE)).fetchall())
-    openKind = openSessionKind(db, mouseId)
+def acrossRestVerdict(db, mouseId, sessions, index):
+    # True takes the charge out, False keeps it as one the current rules save too, and None keeps it since the rows around it don't line up
+    charge = sessions[index]
+    if (index == 0 or index + 1 >= len(sessions) or charge.startPercent is None or charge.endPercent is None):
+        return None
+    # the live rules save a charge across a rest between the discharge its rise ended and the one the rise started
+    before = sessions[index - 1]
+    after = sessions[index + 1]
+    if (before.kind != DISCHARGE or after.kind != DISCHARGE or before.endAt != charge.startAt or before.endPercent != charge.startPercent or after.startAt != charge.endAt):
+        return None
+    found = db.execute("select seq from readings where mouseId = ? and at = ? and percent = ? and origin in (0, 1, 5) order by seq limit 1", (mouseId, charge.endAt, charge.endPercent)).fetchone()
+    if (found is None):
+        return None
+    riseSeq = found[0]
+    rise = charge.endPercent - charge.startPercent
+    percents = [percent for (percent,) in db.execute("select percent from readings where mouseId = ? and percent is not null and (at < ? or (at = ? and seq <= ?)) order by at desc, seq desc limit ?", (mouseId, charge.endAt, charge.endAt, riseSeq, COARSE_READINGS))]
+    if (rise < COARSE_CHARGE_RISE and all(percent % COARSE_STEP == 0 for percent in percents)):
+        return True
+    # the rise turns out a rebound at the first reading of its own discharge that falls back half of it within REBOUND_SECONDS, the way checkRebound judges it live
+    until = charge.endAt + REBOUND_SECONDS if after.endAt is None else min(charge.endAt + REBOUND_SECONDS, after.endAt)
+    for at, percent, charging in db.execute("select at, percent, charging from readings where mouseId = ? and origin in (0, 1, 5) and (at > ? or (at = ? and seq > ?)) and at <= ? order by at, seq", (mouseId, charge.endAt, charge.endAt, riseSeq, until)).fetchall():
+        if (charging in CHARGING_CODES):
+            return False
+        if (percent is None or charge.endPercent - percent < (rise + 1) // 2):
+            continue
+        # a clock set back can put another session's readings between the rise and the fall, which the dates alone can't tell from the discharge's own
+        if (any(other.id not in (before.id, charge.id, after.id) and other.startAt < at and (other.endAt is None or other.endAt > charge.endAt) for other in sessions)):
+            return None
+        return True
+    return False
+
+
+def sessionReadings(db, mouseId, session):
+    # a session's readings are the last readingCount saved up to its end, which leaves out one the session before it saved in the same second, counted in order so a tie of powers goes to the one seen first
+    if (session.endAt is None):
+        found = db.execute("select power, percent from readings where mouseId = ? and at >= ? and origin in (0, 1, 5) order by at desc, seq desc limit ?", (mouseId, session.startAt, session.readingCount)).fetchall()
+    else:
+        found = db.execute("select power, percent from readings where mouseId = ? and at >= ? and at <= ? and origin in (0, 1, 5) order by at desc, seq desc limit ?", (mouseId, session.startAt, session.endAt, session.readingCount)).fetchall()
+    powers = Counter(power for power, percent in reversed(found) if power is not None)
+    lowest = min((percent for power, percent in found if percent is not None), default=None)
+    return powers, lowest
+
+
+def mergeDischarges(db, mouseId, ended, after, charge):
+    # the discharge the rise ended goes on through the one the rise started, as rejoin does live, and the charge between them goes away
+    if (ended.powers is None):
+        ended.powers, ended.lowest = sessionReadings(db, mouseId, ended)
     saved = savedTrack(db, mouseId)
-    measured = set(db.execute("select at, fromPercent, toPercent from steps where mouseId = ? and kind = ? and unbroken = 1", (mouseId, DISCHARGE)).fetchall())
-    db.execute("savepoint rebuildMouse")
-    for table in ("steps", "sessions", "tracks"):
-        db.execute("delete from " + table + " where mouseId = ?", (mouseId,))
-    writer = RebuildWriter(db, mouseId)
-    track = Track(bool(wakeSupport), reportsItselfSince)
-    newest = None
-    # a cursor of its own, so a long history streams through instead of sitting in memory
-    for found in db.execute("select at, origin, percent, level, charging, power, millivolts from readings where mouseId = ? order by at, seq", (mouseId,)):
-        row = Row(*found)
-        if (row.origin in MARKER_ORIGINS):
-            track.applyMarker(row, writer)
-        else:
-            track.applyReading(row, writer)
-        newest = row
-    if (newest is not None):
-        writer.saveTrack(track, newest)
-    rebuilt = Counter(db.execute("select startAt, startPercent from sessions where mouseId = ? and kind = ?", (mouseId, CHARGE)).fetchall())
-    # a charge the live rules didn't save, or one with readings that they did, an open session of another kind, or a last reading other than the one that came in last, means the replay didn't see what they saw, so the mouse keeps the rows it had
-    lastDiffers = saved is not None and track.last != Row(*(saved[name] for name in ("at", "origin", "percent", "level", "charging", "power", "millivolts")))
-    if (rebuilt - charges or (charges - rebuilt) - acrossRests or openSessionKind(db, mouseId) != openKind or lastDiffers):
-        db.execute("rollback to rebuildMouse")
-        db.execute("release rebuildMouse")
-        return False
-    # a drop is measured only while wakes can be seen, which the readings don't say, so one the live rules didn't measure stays unmeasured
-    for at, fromPercent, toPercent in db.execute("select at, fromPercent, toPercent from steps where mouseId = ? and kind = ? and unbroken = 1", (mouseId, DISCHARGE)).fetchall():
-        if ((at, fromPercent, toPercent) not in measured):
-            db.execute("update steps set unbroken = 0 where mouseId = ? and kind = ? and at = ? and fromPercent = ? and toPercent = ?", (mouseId, DISCHARGE, at, fromPercent, toPercent))
-    db.execute("release rebuildMouse")
-    return True
-
-
-def openSessionKind(db, mouseId):
-    found = db.execute("select kind from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
-    return None if found is None else found[0]
+    tracked = saved is not None and saved["session"] == after.id
+    if (tracked):
+        powers, lowest = saved["powers"], saved["lowest"]
+    else:
+        powers, lowest = sessionReadings(db, mouseId, after)
+    # a drop is measured only from below the lowest level its discharge reached before it, which now takes in the readings before the rise, so a drop can lose its measure here but never gain one
+    if (ended.lowest is not None):
+        db.execute("update steps set unbroken = 0 where mouseId = ? and kind = ? and session = ? and fromPercent >= ?", (mouseId, DISCHARGE, after.id, ended.lowest))
+    db.execute("update steps set session = ? where mouseId = ? and session = ?", (ended.id, mouseId, after.id))
+    ended.endAt = after.endAt
+    ended.endPercent = after.endPercent
+    ended.readingCount += after.readingCount
+    ended.slowCount += after.slowCount
+    ended.errorCount += after.errorCount
+    ended.powers.update(powers)
+    if (lowest is not None):
+        ended.lowest = lowest if ended.lowest is None else min(ended.lowest, lowest)
+    power = ended.powers.most_common(1)[0][0] if ended.powers else None
+    db.execute("update sessions set endAt = ?, endPercent = ?, power = ?, readingCount = ?, slowCount = ?, errorCount = ? where id = ?", (ended.endAt, ended.endPercent, power, ended.readingCount, ended.slowCount, ended.errorCount, ended.id))
+    db.execute("delete from sessions where mouseId = ? and id in (?, ?)", (mouseId, after.id, charge.id))
+    if (tracked):
+        db.execute("update tracks set session = ?, readingCount = ?, lowest = ?, powers = ? where mouseId = ?", (ended.id, ended.readingCount, ended.lowest, json.dumps(list(ended.powers.items())), mouseId))
 
 
 class NullWriter:

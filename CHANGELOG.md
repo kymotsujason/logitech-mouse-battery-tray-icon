@@ -7,7 +7,7 @@ This file lists the changes in each release of Mouse Battery, newest first.
 ### Added
 
 - For a mouse that reports its level in steps of 5%, such as the MX Master 3S, the battery window now works out how long a full charge lasts, the time left, the time to full, and the wear check from whole steps and whole charges, and the health box says these figures are estimates. Its drain figures start once the mouse has been seen falling asleep and waking up, the same as for any other mouse.
-- When an update changes how charges and drops are worked out, the battery service works them out again from the saved readings at its next start, so the history matches the new rules. The history from before is kept beside it as `history.sqlite3.before-rebuild`.
+- When an update changes how charges are worked out, the battery service checks the saved charges against the new rules at its next start and takes out the ones those rules don't save, so the history matches them. The history from before is kept beside it as `history.sqlite3.before-rebuild`.
 
 ### Changed
 
@@ -16,7 +16,7 @@ This file lists the changes in each release of Mouse Battery, newest first.
 
 ### Fixed
 
-- A mouse that reads a few points higher after a rest, such as the PRO X Wireless or the MX Master 3S, no longer shows a charge in the battery window when its level falls back within 30 minutes while the service watches it. The charges it saved that way before are removed too, except for a mouse whose saved readings don't show everything the service saw at the time, such as one read while the clock was set wrong, whose history is left as it was.
+- A mouse that reads a few points higher after a rest, such as the PRO X Wireless or the MX Master 3S, no longer shows a charge in the battery window when its level falls back within 30 minutes while the service watches it. The charges it saved that way before are removed too, apart from one whose saved readings don't line up with the sessions around it, such as after the clock was set back, which is left as it was.
 
 ## 1.2.5, 2026-12-08
 

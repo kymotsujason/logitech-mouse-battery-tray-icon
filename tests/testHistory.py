@@ -2385,13 +2385,44 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.tracks(), tracks)
         return sessions
 
+    @contextlib.contextmanager
+    def underOldRules(self):
+        # 1.2.5 saved every rise of 5 across a rest as a charge and never took one back
+        with mock.patch.object(history, "REBOUND_SECONDS", -1), mock.patch.object(history, "COARSE_CHARGE_RISE", history.CHARGE_RISE):
+            yield
+
     def oldRules(self, version=0):
         # an older release saved a charge the current rules don't, and knew no rules version
+        with self.underOldRules():
+            self.record()
         with self.db() as db:
-            db.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred) values (1, 1, ?, ?, 58, 63, null, 0, 0, 0, 1)", (START + 3000, START + 9001))
             db.execute("delete from rules")
             if (version):
                 db.execute("insert into rules (id, version) values (0, ?)", (version,))
+
+    def startOver(self):
+        self.recorder.stop()
+        shutil.rmtree(self.folder)
+        self.folder = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.recorder.setWakeSupport(KEY, True)
+
+    def rebuiltLikeTheLiveRules(self, script):
+        # the same readings saved under the current rules and under 1.2.5's, whose rebuild has to come out as the current rules saved them
+        script()
+        live = (self.sessions(), self.stepsBySession(), self.tracks())
+        self.startOver()
+        with self.underOldRules():
+            script()
+        old = self.sessions()
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), live[0])
+        self.assertEqual(self.stepsBySession(), live[1])
+        self.assertEqual(self.tracks(), live[2])
+        return old, live[0]
 
     def rulesVersion(self):
         with self.db() as db:
@@ -2423,28 +2454,42 @@ class RebuildTests(RecorderCase):
             sessions = self.rebuiltMatches()
         self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
 
-    def testARiseBeforeARestartStaysACharge(self):
-        # a live load forgets a rise still waiting to turn out a rebound, so the fall after the restart keeps the charge
-        self.event(0, 41)
-        self.marker(600, history.ORIGIN_ASLEEP)
-        self.marker(9000, history.ORIGIN_WAKE)
-        self.event(9001, 47)
-        self.reopen()
-        self.event(9100, 45)
-        self.event(9400, 41)
-        sessions = self.rebuiltMatches()
-        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+    def testTheRebuildTakesOutARiseThatFellBackAfterARestart(self):
+        # a live load forgets a rise still waiting to turn out a rebound, while the readings show it fell back within REBOUND_SECONDS
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.reopen()
+            self.event(9100, 45)
+            self.event(9400, 41)
 
-    def testALinkGapForgetsARiseTheWayARestartDoes(self):
-        # a receiver's link coming back writes the same gap row a restart does, so the fall after it keeps the charge either way
-        self.event(0, 41)
-        self.marker(600, history.ORIGIN_ASLEEP)
-        self.marker(9000, history.ORIGIN_WAKE)
-        self.event(9001, 47)
-        self.marker(9050, history.ORIGIN_GAP)
-        self.event(9100, 43)
-        sessions = self.rebuiltMatches()
-        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        script()
+        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.startOver()
+        with self.underOldRules():
+            script()
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
+
+    def testTheRebuildTakesOutARiseThatFellBackAcrossALinkGap(self):
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.marker(9002, history.ORIGIN_GAP)
+            self.event(9100, 43)
+
+        with self.underOldRules():
+            script()
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
 
     def testALinkGapTellsACoarseMouseTheWayARestartDoes(self):
         # the newest readings are all in fives by the time the link comes back, so a rise of 5 across it is no charge, as after a restart
@@ -2506,7 +2551,6 @@ class RebuildTests(RecorderCase):
         self.recorder.setWakeSupport(KEY, True)
         sessions = self.rebuiltMatches()
         self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
-        self.assertIn("the live rules went by", self.errors.getvalue())
 
     def testAChargeSavedBeforeTheClockWasSetBackKeepsItsOpenCharge(self):
         self.clock.jump(7200)
@@ -2531,35 +2575,146 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.tracks()[0][3:6], (1200, history.ORIGIN_EVENT, 46))
         self.rebuiltMatches()
 
-    def testOnlyTheMouseTheRebuildCantRepeatKeepsItsOldHistory(self):
-        self.record()
-        self.oldRules()
-        self.recorder.setWakeSupport(OTHER, None)
-        self.event(20000, 40, key=OTHER)
-        self.event(20600, 42, key=OTHER)
-        self.recorder.setWakeSupport(OTHER, True)
+    def testAFallTheClockMixedWithAnotherSessionKeepsItsChargeAndNamesTheMouse(self):
+        # after the clock was set back, a later discharge's readings sit between the rise and the fall, so the dates can't say which discharge fell
+        with self.underOldRules():
+            self.event(0, 41)
+            self.event(100, 60, key=OTHER)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9500, 46)
+            self.reopen()
+            self.clock.jump(1000)
+            self.event(10600, 46)
+            self.reopen()
+            self.clock.jump(-1500)
+            self.event(9300, 52)
+            self.event(9400, 43)
         with self.db() as db:
-            other = db.execute("select id from mice where key = ?", (OTHER,)).fetchone()[0]
-            before = db.execute("select kind, startAt, endAt, startPercent from sessions where mouseId = ? order by id", (other,)).fetchall()
             db.execute("delete from rules")
         self.reopen()
-        with self.db() as db:
-            self.assertEqual(db.execute("select kind, startAt, endAt, startPercent from sessions where mouseId = ? order by id", (other,)).fetchall(), before)
-            # the first mouse still loses the charge across its rest that the current rules don't save
-            self.assertEqual(db.execute("select count(*) from sessions where mouseId = 1 and kind = 1 and readingCount = 0").fetchone()[0], 0)
-        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        sessions = self.sessions()
+        self.assertIn((history.CHARGE, 0, 9001, 41, 47, None, 0, 0, 0, 1), sessions)
+        # the second rise fell back in its own discharge with nothing between, so it's taken out
+        self.assertNotIn(9300, [s[2] for s in sessions])
+        self.assertIn("on mouse " + KEY + " (1 charge)", self.errors.getvalue())
+        self.assertNotIn(OTHER, self.errors.getvalue())
 
     def testAnOldHistoryLosesTheChargeTheCurrentRulesDontSave(self):
-        self.record()
-        sessions = self.sessions()
-        self.oldRules()
-        self.assertNotEqual(self.sessions(), sessions)
+        old, live = self.rebuiltLikeTheLiveRules(self.record)
+        self.assertEqual(len(old), len(live) + 2)
+        self.assertIn("took out 1 charge saved across a rest", self.errors.getvalue())
+
+    def testARiseThatFellBackInAnOpenDischargeCarriesItsSavedState(self):
+        def script():
+            self.event(0, 60, power=0)
+            self.event(1200, 59)
+            self.marker(2000, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 65, power=1)
+            self.event(9100, 62, power=1)
+            self.event(9200, 61, power=1)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([(s[0], s[2], s[5], s[6]) for s in live], [(history.DISCHARGE, None, 1, 5)])
+
+    def testRisesThatFellBackOneAfterAnotherAllJoinTheFirstDischarge(self):
+        def script():
+            self.event(0, 60)
+            self.event(1800, 59)
+            for start, high, low in ((3000, 65, 61), (12000, 67, 63)):
+                self.marker(start, history.ORIGIN_ASLEEP)
+                self.marker(start + 6000, history.ORIGIN_WAKE)
+                self.event(start + 6001, high)
+                self.event(start + 6100, low)
+            for index, percent in enumerate(range(62, 56, -1)):
+                self.event(20000 + 2000 * index, percent)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+        # only the drops from below the first discharge's lowest of 59 stay measured
+        self.assertEqual([(s[3], s[4], s[6]) for s in self.stepsBySession() if s[1] >= 22000], [(62, 61, 0), (61, 60, 0), (60, 59, 0), (59, 58, 0), (58, 57, 1)])
+
+    def testARiseThatHoldsStaysAChargeInTheRebuild(self):
+        # taken before the old rules change the constant
+        late = 9001 + history.REBOUND_SECONDS + 1
+
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9100, 46)
+            self.event(late, 44)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual(old, live)
+        self.assertIn("took out 0 charges", self.errors.getvalue())
+
+    def testAChargingCodeBeforeTheFallKeepsTheChargeInTheRebuild(self):
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9100, 47, charging=1)
+            self.event(9200, 40, charging=0)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual(old, live)
+
+    def testACoarseMousesRiseOfOneStepIsTakenOut(self):
+        with mock.patch.object(history, "COARSE_READINGS", 3):
+            def script():
+                self.event(0, 50)
+                self.event(1200, 45)
+                self.marker(2000, history.ORIGIN_ASLEEP)
+                self.marker(9000, history.ORIGIN_WAKE)
+                self.event(9001, 50)
+                self.event(16000, 45)
+
+            old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+
+    def testTheRebuildLeavesADischargeStartWhereTheClockPutIt(self):
+        # the rows sorted by date start the discharge at the reading from the boot whose clock was behind, while it started at the first one that came in
+        self.clock.jump(7200)
+        self.event(7200, 60)
+        self.event(7800, 59)
         self.reopen()
-        self.assertEqual(self.sessions(), sessions)
-        self.assertIn("worked out again", self.errors.getvalue())
+        self.clock.jump(-7800)
+        self.event(600, 60)
+        self.event(2400, 59)
+        self.event(9000, 58)
+        self.assertEqual([(s[0], s[1]) for s in self.sessions()], [(history.DISCHARGE, 7200)])
+        self.assertIn((9000, 59, 58), [(s[1], s[3], s[4]) for s in self.stepsBySession()])
+        self.rebuiltMatches()
+
+    def testTheRebuildKeepsTheChargesInTheOrderTheyCameIn(self):
+        # the newest charge is the one saved last, which a sort by date would turn around after the clock was set back
+        self.clock.jump(7200)
+        self.event(7200, 50, charging=1)
+        self.event(7800, 50, charging=0)
+        self.reopen()
+        self.clock.jump(-7800)
+        self.event(600, 40, charging=1)
+        self.event(1200, 40, charging=0)
+        self.event(9000, 38)
+        sessions = self.rebuiltMatches()
+        self.assertEqual([s[1] for s in sessions if s[0] == history.CHARGE], [7200, 600])
+
+    def testLosingWakeSupportKeepsTheDropsItMeasured(self):
+        for index in range(12):
+            self.event(1800 * index, 80 - index)
+        self.recorder.setWakeSupport(KEY, False)
+        self.assertIn(1, [s[6] for s in self.steps()])
+        self.rebuiltMatches()
 
     def testTheHistoryBeforeARebuildIsKept(self):
-        self.record()
         self.oldRules()
         before = self.sessions()
         self.reopen()
@@ -2571,7 +2726,6 @@ class RebuildTests(RecorderCase):
         self.assertEqual(kept, before)
 
     def testAHistoryOnTheCurrentRulesIsLeftAlone(self):
-        self.record()
         self.oldRules(history.RULES_VERSION)
         before = self.sessions()
         self.reopen()
@@ -2579,7 +2733,6 @@ class RebuildTests(RecorderCase):
         self.assertFalse(os.path.exists(os.path.join(self.folder, history.REBUILD_BACKUP)))
 
     def testAReadingAfterTheRebuildContinuesTheOpenDischarge(self):
-        self.record()
         self.oldRules()
         self.reopen()
         count = len(self.sessions())
@@ -2591,7 +2744,6 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.tracks()[0][:3], (history.DISCHARGE, 14000, sessions[-1][6]))
 
     def testARebuildThatBreaksLeavesTheHistoryAsItWas(self):
-        self.record()
         self.oldRules()
         before = self.sessions()
         real = history.rebuildMouse
@@ -2608,7 +2760,6 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.rows()[-1][2], 97)
 
     def testADatabaseErrorDuringTheRebuildPutsItOff(self):
-        self.record()
         self.oldRules()
         before = self.sessions()
         real = history.rebuildMouse
@@ -2625,7 +2776,6 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.rows()[-1][2], 97)
 
     def testASummaryFromBeforeTheRebuildIsntReusedAfterIt(self):
-        self.record()
         self.oldRules()
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
@@ -2635,7 +2785,6 @@ class RebuildTests(RecorderCase):
         self.assertNotEqual(self.recorder.revision(KEY), before)
 
     def testABackupThatFailsPutsTheRebuildOff(self):
-        self.record()
         self.oldRules()
         before = self.sessions()
         with mock.patch.object(history.Store, "writeBackup", side_effect=OSError("disk full")):
@@ -2666,7 +2815,6 @@ class RebuildTests(RecorderCase):
 
     def testACopyTheDatabaseCantMakePutsTheRebuildOffAndKeepsItOpen(self):
         # SQLite answers a serialize it can't allocate with this error, and the history it couldn't copy still opens and saves
-        self.record()
         self.oldRules()
         before = self.sessions()
         self.reopenUnserializable(sqlite3.OperationalError("unable to serialize 'main'"))
@@ -2677,14 +2825,12 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.rows()[-1][2], 97)
 
     def testACopyThatRunsOutOfMemoryNamesTheError(self):
-        self.record()
         self.oldRules()
         self.reopenUnserializable(MemoryError())
         self.assertIsNone(self.rulesVersion())
         self.assertIn("(MemoryError)", self.errors.getvalue())
 
     def testTheBackupsNameReachesTheDiskBeforeTheRebuild(self):
-        self.record()
         self.oldRules()
         events = []
         fsync = os.fsync
@@ -2704,7 +2850,6 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
 
     def testABackupThatFailsToMoveIntoPlaceLeavesNoPartialCopy(self):
-        self.record()
         self.oldRules()
         with mock.patch.object(os, "replace", side_effect=OSError("read only")):
             self.reopen()
