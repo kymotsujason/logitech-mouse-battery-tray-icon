@@ -11,19 +11,19 @@ Mouse Battery isn't affiliated with Logitech.
 On Ubuntu and Debian, download the `.deb` from the [latest release](https://github.com/kymotsujason/logitech-mouse-battery-tray-icon/releases/latest) and double click it, or install it from a terminal:
 
 ```bash
-sudo apt install ./logitech-mouse-battery_1.2.5_all.deb
+sudo apt install ./logitech-mouse-battery_1.2.6_all.deb
 ```
 
 On Fedora, download the `.rpm` from the same page:
 
 ```bash
-sudo dnf install ./logitech-mouse-battery-1.2.5-1.noarch.rpm
+sudo dnf install ./logitech-mouse-battery-1.2.6-1.noarch.rpm
 ```
 
 On Arch, download the `.pkg.tar.zst` from the same page and install it with pacman:
 
 ```bash
-sudo pacman -U ./logitech-mouse-battery-1.2.5-1-any.pkg.tar.zst
+sudo pacman -U ./logitech-mouse-battery-1.2.6-1-any.pkg.tar.zst
 ```
 
 An AUR package will follow once the AUR opens account registrations again.
@@ -33,7 +33,7 @@ The package gives Mouse Battery's service access to your receiver or cable, incl
 Each file in a release after 1.1.0 comes with a signed record of how it was built. To check a download with the GitHub CLI before you install it:
 
 ```bash
-gh attestation verify ./logitech-mouse-battery-1.2.5-1-any.pkg.tar.zst --repo kymotsujason/logitech-mouse-battery-tray-icon
+gh attestation verify ./logitech-mouse-battery-1.2.6-1-any.pkg.tar.zst --repo kymotsujason/logitech-mouse-battery-tray-icon
 ```
 
 ## Use
@@ -50,13 +50,13 @@ Opening the menu refreshes the reading of each mouse the battery service reads i
 
 ## Battery window
 
-Click the tray icon, or pick "Battery Health" from its menu, to open the battery window. It shows the mouse's level and status, a health box, and a level chart for the last 24 hours, 7 days, or 30 days. It also shows how many hours a charge lasts and how fast it charges month by month, and when the mouse was last charged. With two or more mice, a sidebar lists them all. The window draws its own title bar, so you move it by dragging any empty space and maximize it with a double click.
+Click the tray icon, or pick "Battery Health" from its menu, to open the battery window. It shows the mouse's level and status, a health box, and a level chart for the last 24 hours, 7 days, or 30 days. It also shows how many hours a charge lasts and how fast it charges month by month, and when the mouse was last charged. Faded bars in the level chart are estimated, for a stretch when nothing was watching the mouse, such as while the computer was off. With two or more mice, a sidebar lists them all. The window draws its own title bar, so you move it by dragging any empty space and maximize it with a double click.
 
 ![The battery window with the level chart](docs/window-level.png)
 
 ![The battery window with the hours per charge chart](docs/window-hours.png)
 
-The health box leads with what it has already measured, such as how many hours a full charge gives and how long charging from 20% to 80% takes, which usually shows up after a charge or two. It also compares how the battery drains and charges now with how it did when tracking began. A first look comes after about 12 charges and warns only when a charge lasts 25% less or charging takes 25% longer. The full check takes over after about 42 charges and warns at 15%. Some mice report too little for these figures, and the box says so when that happens.
+The health box leads with what it has already measured, such as how many hours a full charge gives and how long charging from 20% to 80% takes, which usually shows up after a charge or two. It also compares how the battery drains and charges now with how it did when tracking began. A first look comes after about 12 charges and warns only when a charge lasts 25% less or charging takes 25% longer. The full check takes over after about 42 charges and warns at 15%. A mouse that reports its level in steps of 5% gets these figures estimated from whole steps and whole charges, and the box says so. Some mice report too little for these figures at all, and the box says so when that happens.
 
 "Check whether mice are asleep" reads the mice the battery service reads itself every 30 seconds, every minute, or every 5 minutes, so the icon turns gray soon after one sleeps. A mouse read through UPower updates on its own and shows as asleep when its link drops. The check is off unless you turn it on.
 

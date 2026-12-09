@@ -2,6 +2,21 @@
 
 This file lists the changes in each release of Mouse Battery, newest first.
 
+## 1.2.6, 2026-12-08
+
+### Added
+
+- For a mouse that reports its level in steps of 5%, such as the MX Master 3S, the battery window now works out how long a full charge lasts, the time left, the time to full, and the wear check from whole steps and whole charges, and the health box says these figures are estimates.
+
+### Changed
+
+- The level chart of a mouse that reports in steps of 5% falls smoothly over the time the mouse was in use, instead of in flat steps.
+- The level chart fills the stretches when nothing was watching the mouse, such as while the computer was off, with faded bars from the level before to the level after, and their readout says they're estimated.
+
+### Fixed
+
+- A mouse that reads a few points higher after a rest, such as the PRO X Wireless or the MX Master 3S, no longer shows a charge in the battery window when its level falls back within 30 minutes. Charges it already saved stay in the history.
+
 ## 1.2.5, 2026-12-08
 
 ### Added
