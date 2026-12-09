@@ -106,23 +106,33 @@ def exportErrorText(error):
     return EXPORT_ERRORS.get(error, "Couldn't reach the battery service (" + error + ").")
 
 
+UNFINISHED_LEFT = "left"
+UNFINISHED_UNCHECKED = "unchecked"
+
+
 def removeQuietly(path, identity):
     # the file can be moved and another put under its name before the answer comes, and that one isn't the copy's to remove
-    # gives back True when the copy is still there because it couldn't be removed
+    # gives back UNFINISHED_LEFT when the copy is still there because it couldn't be removed, UNFINISHED_UNCHECKED when the path couldn't be inspected so the copy may still be there, and None when there's nothing to report
     try:
         found = os.stat(path, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
     except OSError:
-        return False
+        return UNFINISHED_UNCHECKED
     if ((found.st_dev, found.st_ino) != identity):
-        return False
+        return None
     try:
         os.unlink(path)
+    except FileNotFoundError:
+        return None
     except OSError:
-        return True
-    return False
+        return UNFINISHED_LEFT
+    return None
 
 
-def leftBehindText(path):
+def leftBehindText(path, reason=UNFINISHED_LEFT):
+    if (reason == UNFINISHED_UNCHECKED):
+        return "The unfinished file " + path + " may still be there, since its folder couldn't be checked, so look for it and delete it yourself."
     return "The unfinished file " + path + " is still there, so delete it yourself."
 
 
@@ -285,8 +295,9 @@ class ServiceWatcher(QObject):
             if (error is not None):
                 printLine("Couldn't save the history: " + error)
                 text = exportErrorText(error)
-                if (removeQuietly(path, identity)):
-                    text += " " + leftBehindText(path)
+                left = removeQuietly(path, identity)
+                if (left is not None):
+                    text += " " + leftBehindText(path, left)
                 onAnswer(None, text)
                 return
             onAnswer(path, None)

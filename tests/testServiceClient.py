@@ -875,6 +875,33 @@ class ExportTests(unittest.TestCase):
         left = os.path.join(self.downloads, os.listdir(self.downloads)[0])
         self.assertEqual(errors.getvalue(), serviceClient.exportErrorText(serviceState.HISTORY_UNAVAILABLE) + "\n" + serviceClient.leftBehindText(left) + "\n")
 
+    def refuseTheStat(self):
+        real = os.stat
+
+        def stat(path, *args, **kwargs):
+            if (str(path).startswith(self.downloads)):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real(path, *args, **kwargs)
+        return mock.patch.object(serviceClient.os, "stat", side_effect=stat)
+
+    def testARefusedExportNamesAFileItCouldntInspect(self):
+        self.receiverList.recorder = history.Recorder(None)
+        with self.refuseTheStat(), mock.patch.object(sys, "stderr", io.StringIO()):
+            path, error = self.export()
+        left = os.path.join(self.downloads, os.listdir(self.downloads)[0])
+        self.assertIsNone(path)
+        self.assertEqual(error, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE] + " " + serviceClient.leftBehindText(left, serviceClient.UNFINISHED_UNCHECKED))
+        self.assertIn("may still be there", error)
+
+    def testTheTerminalExportNamesAFileItCouldntInspect(self):
+        import exportHistory
+        refused = QDBusMessage.createError(serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
+        errors = io.StringIO()
+        with self.refuseTheStat(), mock.patch.object(exportHistory.dbusCalls, "call", return_value=refused), mock.patch.object(sys, "stderr", errors):
+            self.assertEqual(exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000), 1)
+        left = os.path.join(self.downloads, os.listdir(self.downloads)[0])
+        self.assertEqual(errors.getvalue(), serviceClient.exportErrorText(serviceState.HISTORY_UNAVAILABLE) + "\n" + serviceClient.leftBehindText(left, serviceClient.UNFINISHED_UNCHECKED) + "\n")
+
     def testAFolderItCantWriteInSaysSo(self):
         self.watcher.exportHistory(lambda path, error: self.answers.append((path, error)), os.path.join(self.folder, "missing"), 1790000000)
         self.assertEqual(self.answers, [])

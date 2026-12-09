@@ -27,8 +27,8 @@ def exportHistory(bus, folder, now):
     if (error is not None):
         left = serviceClient.removeQuietly(path, identity)
         print(serviceClient.exportErrorText(error), file=sys.stderr)
-        if (left):
-            print(serviceClient.leftBehindText(path), file=sys.stderr)
+        if (left is not None):
+            print(serviceClient.leftBehindText(path, left), file=sys.stderr)
         return 1
     print("Saved the history to " + path)
     print("It shows when each mouse was used and charged, so send it only to someone you trust.")
