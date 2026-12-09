@@ -657,7 +657,7 @@ class SavedSession:
 
 
 def rebuildMouse(db, mouseId):
-    # a clock set back while the service was stopped leaves the readings out of the order they came in, so each charge across a rest is judged only by what the live rules saved with it, the sessions on either side and the drops of the discharge it started
+    # a clock set back while the service was stopped leaves the readings out of the order they came in, so each charge across a rest is judged by what the live rules saved with it, the sessions on either side and the drops of the discharge it started, while a reading on power at the rise, or a charging code or a gap saved in its fall, can only keep it
     sessions = [SavedSession(found) for found in db.execute("select id, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions where mouseId = ? order by id", (mouseId,)).fetchall()]
     charges = [index for index, session in enumerate(sessions) if (0 < index < len(sessions) - 1 and session.kind == CHARGE and session.inferred and not session.readingCount)]
     if (not charges):
@@ -670,6 +670,11 @@ def rebuildMouse(db, mouseId):
         powered.append(at)
         if (code in CHARGING_CODES):
             charging.append(at)
+    # the rows saved in each second that holds a gap, in the order they were saved, which says whether a gap in the rise's own second came before its reading or after it
+    gaps = {}
+    for at, origin, percent in db.execute("select at, origin, percent from readings where mouseId = ? and at in (select at from readings where mouseId = ? and origin = ?) order by at, seq", (mouseId, mouseId, ORIGIN_GAP)).fetchall():
+        gaps.setdefault(at, []).append((origin, percent))
+    gapDates = sorted(gaps)
     drops = {}
     for session, at, minutesPerPercent, fromPercent, toPercent in db.execute("select session, at, minutesPerPercent, fromPercent, toPercent from steps where mouseId = ? and kind = ? order by at, seq", (mouseId, DISCHARGE)).fetchall():
         drops.setdefault(session, []).append((at, minutesPerPercent * (fromPercent - toPercent) * 60, fromPercent, toPercent))
@@ -685,10 +690,10 @@ def rebuildMouse(db, mouseId):
         after = sessions[index + 1]
         if (ended.kind != DISCHARGE or after.kind != DISCHARGE or charge.startPercent is None or charge.endPercent is None):
             continue
-        if (not (risesOneStep(charge, fives) or fallsBack(charge, drops.get(after.id, []), charging))):
+        if (not (risesOneStep(charge, fives) or fallsBack(charge, drops.get(after.id, []), charging, gaps, gapDates))):
             continue
         # a reading on the cable at the rise, such as a mouse reporting full there, keeps the charge
-        if (readAt(powered, charge.endAt, charge.endAt)):
+        if (anyDatedWithin(powered, charge.endAt, charge.endAt)):
             continue
         if (not joins(charge, ended, after)):
             unchecked += 1
@@ -704,8 +709,8 @@ def risesOneStep(charge, fives):
     return fives and 0 < rise < COARSE_CHARGE_RISE
 
 
-def fallsBack(charge, drops, charging):
-    # the drops were saved live and measured on the boot clock, and while each starts where the one before it ended, they're one stretch the service watched with no gap or restart in it, the way checkRebound has to see the fall
+def fallsBack(charge, drops, charging, gaps, gapDates):
+    # the drops were saved live and measured on the boot clock, and a chain of them, each starting where the one before it ended, shows the fall only when no gap came in it, since every load and every link coming back writes one at its first reading, and the first drop after it starts there, which a clock set back can put in the second of the rise
     rise = charge.endPercent - charge.startPercent
     if (rise <= 0):
         return False
@@ -719,14 +724,26 @@ def fallsBack(charge, drops, charging):
         if (seconds > REBOUND_SECONDS):
             return False
         if (charge.endPercent - toPercent >= (rise + 1) // 2):
-            # a charging code ends the wait live, and one another session saved in that time can only keep the charge
-            return not readAt(charging, charge.endAt, max(charge.endAt, dropAt))
+            # a charging code ends the wait live, and a charging code or a gap dated in that time, even one another session saved, can only keep the charge
+            last = max(charge.endAt, dropAt)
+            return not (anyDatedWithin(charging, charge.endAt, last) or gapAfterRise(charge, gaps, gapDates, last))
         at = dropAt
         percent = toPercent
     return False
 
 
-def readAt(dates, first, last):
+def gapAfterRise(charge, gaps, gapDates, last):
+    if (anyDatedWithin(gapDates, charge.endAt + 1, last)):
+        return True
+    # a load or a link coming back writes its gap just before the reading it came back with, which can be the rise, so in the rise's own second only a gap saved after that reading counts, and a second without the reading can't say
+    rows = gaps.get(charge.endAt, [])
+    rise = next((index for index, (origin, percent) in enumerate(rows) if origin not in MARKER_ORIGINS and percent == charge.endPercent), None)
+    if (rise is None):
+        return bool(rows)
+    return any(origin == ORIGIN_GAP for origin, percent in rows[rise + 1:])
+
+
+def anyDatedWithin(dates, first, last):
     index = bisect.bisect_left(dates, first)
     return index < len(dates) and dates[index] <= last
 
