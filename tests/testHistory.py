@@ -2487,8 +2487,8 @@ class RebuildTests(RecorderCase):
             sessions = self.rebuiltMatches()
         self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
 
-    def testTheRebuildTakesOutARiseThatFellBackAfterARestart(self):
-        # a live load forgets a rise still waiting to turn out a rebound, while the readings show it fell back within REBOUND_SECONDS
+    def testARestartBeforeTheFallKeepsTheChargeLiveAndInTheRebuild(self):
+        # a live load forgets a rise still waiting to turn out a rebound, and the restart drops the drop in progress, so the saved drops can't show the fall either
         def script():
             self.event(0, 41)
             self.marker(600, history.ORIGIN_ASLEEP)
@@ -2498,18 +2498,12 @@ class RebuildTests(RecorderCase):
             self.event(9100, 45)
             self.event(9400, 41)
 
-        script()
-        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.startOver()
-        with self.underOldRules():
-            script()
-        with self.db() as db:
-            db.execute("delete from rules")
-        self.reopen()
-        self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual(old, live)
 
-    def testALinkComingBackKeepsARiseWaitingLiveAndInTheRebuild(self):
-        # a link up writes its wake, the battery event of the same wake, and then the gap row
+    def testALinkComingBackKeepsARiseWaitingLiveButNotInTheRebuild(self):
+        # a link up writes its wake, the battery event of the same wake, and then the gap row, which the rise waits through live while the drop from it goes with the gap
         def script():
             self.event(0, 41)
             self.marker(600, history.ORIGIN_ASLEEP)
@@ -2519,9 +2513,17 @@ class RebuildTests(RecorderCase):
             self.marker(9001, history.ORIGIN_GAP)
             self.event(9100, 43)
 
-        old, live = self.rebuiltLikeTheLiveRules(script)
+        script()
+        self.assertEqual([(s[0], s[1], s[2]) for s in self.sessions()], [(history.DISCHARGE, 0, None)])
+        self.startOver()
+        with self.underOldRules():
+            script()
+        old = self.sessions()
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertEqual([(s[0], s[1], s[2]) for s in live], [(history.DISCHARGE, 0, None)])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), old)
 
     def testALinkGapTellsACoarseMouseTheWayARestartDoes(self):
         # the newest readings are all in fives by the time the link comes back, so a rise of 5 across it is no charge, as after a restart
@@ -2607,9 +2609,9 @@ class RebuildTests(RecorderCase):
         self.assertEqual(self.tracks()[0][3:6], (1200, history.ORIGIN_EVENT, 46))
         self.rebuiltMatches()
 
-    def testAFallTheClockMixedWithAnotherSessionKeepsItsChargeAndNamesTheMouse(self):
-        # after the clock was set back, a later discharge's readings sit between the rise and the fall, so the dates can't say which discharge fell
-        with self.underOldRules():
+    def testAFallTheClockMixedWithAnotherSessionIsJudgedByItsOwnDropsAndNamesTheMouse(self):
+        # after the clock was set back, a later discharge's readings sit between the first rise and the second one's fall, while each discharge's own drops still say whether it fell
+        def script():
             self.event(0, 41)
             self.event(100, 60, key=OTHER)
             self.marker(600, history.ORIGIN_ASLEEP)
@@ -2623,14 +2625,13 @@ class RebuildTests(RecorderCase):
             self.clock.jump(-1500)
             self.event(9300, 52)
             self.event(9400, 43)
-        before = self.sessions()
-        with self.db() as db:
-            db.execute("delete from rules")
-        self.reopen()
-        # the second rise fell back, but the discharge it started was saved after the clock went back, so its rows by date aren't the ones it saved and it stays too
-        self.assertEqual(self.sessions(), before)
-        self.assertIn((history.CHARGE, 0, 9001, 41, 47, None, 0, 0, 0, 1), before)
-        self.assertIn("on mouse " + KEY + " (2 charges)", self.errors.getvalue())
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        # the other mouse's discharge is the second session
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertIn((history.CHARGE, 0, 9001, 41, 47, None, 0, 0, 0, 1), live)
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertIn("took out 1 charge saved across a rest", self.errors.getvalue())
         self.assertNotIn(OTHER, self.errors.getvalue())
 
     def testAReadingFromBeforeTheChargeCantTakeItOut(self):
@@ -2680,8 +2681,8 @@ class RebuildTests(RecorderCase):
         self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
         self.assertEqual(old, live)
 
-    def testARiseThatFellBackAfterACoarseStepIsTakenOut(self):
-        # the step of 5 after the second wake is no charge to the live rules, so the fall after it still belongs to the first rise's discharge
+    def testARiseWhoseDropsBreakAtACoarseStepStaysACharge(self):
+        # the step of 5 after the second wake is no charge to the live rules, which then see the first rise fall back, while the drops of its discharge break at that step
         def script():
             self.event(0, 40)
             self.marker(600, history.ORIGIN_ASLEEP)
@@ -2692,49 +2693,71 @@ class RebuildTests(RecorderCase):
             self.event(9301, 55)
             self.event(9500, 45)
 
-        old, live = self.rebuiltLikeTheLiveRules(script)
+        script()
+        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
+        self.startOver()
+        with self.underOldRules():
+            script()
+        old = self.sessions()
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        # only the step of 5 goes, and the discharge it split joins up
+        self.assertEqual(self.sessions(), [old[0], old[1], (history.DISCHARGE, 9001, None, 50, None, 0, 3, 0, 0, 0)])
 
-    def testARiseLongAfterTheClockWentBackIsStillTakenOut(self):
-        # only the first discharge's rows are out of order, and the sessions after it are placed from the newest rows back
+    def testARiseThatFellBackIsTakenOutAfterTheClockWentBackInItsDischarge(self):
+        # the reading after the restart is dated among the discharge's earlier rows, which the saved drops don't read
         def script():
-            self.event(10000, 40)
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9100, 43)
+            self.event(9200, 42)
             self.reopen()
-            self.event(6000, 41)
-            self.event(12000, 41, charging=1)
-            self.event(13000, 70, charging=1)
-            self.event(14000, 70, charging=0)
-            self.marker(15000, history.ORIGIN_ASLEEP)
-            self.marker(24000, history.ORIGIN_WAKE)
-            self.event(24001, 76)
-            self.event(24100, 72)
+            self.clock.jump(-150)
+            self.event(9050, 42, power=2)
 
         old, live = self.rebuiltLikeTheLiveRules(script)
-        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertEqual([s[0] for s in live], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
         self.assertNotIn("left as they were", self.errors.getvalue())
 
-    def testAChargersReadingInTheSameSecondStaysOutOfTheJoinedDischarge(self):
-        # the discharge's last reading and the charge's first share a second, and only the discharge's go into the joined discharge's power
-        def script():
+    def testARiseReadOnTheCableKeepsTheChargeInTheRebuild(self):
+        # a mouse can report full or its power byte on the cable at the rise, which the live rules still rejoin when the level falls back
+        def full():
+            self.event(0, 94)
+            self.marker(600, history.ORIGIN_GAP)
+            self.event(9001, 100, charging=3, power=1)
+            self.event(9200, 97)
+
+        def powered():
             self.event(0, 42)
             self.event(1200, 41)
             self.marker(2000, history.ORIGIN_ASLEEP)
             self.marker(9000, history.ORIGIN_WAKE)
             self.event(9001, 47, power=1)
-            self.event(9100, 43, power=1)
-            self.clock.now = START + 9200
-            self.recorder.addReading(KEY, battery(42, 0, 1), history.ORIGIN_EVENT, at=START + 9200)
-            self.recorder.addReading(KEY, battery(42, 1, 2), history.ORIGIN_EVENT, at=START + 9200)
-            self.at(9202)
+            self.event(9100, 43)
+            self.event(9200, 42)
 
-        old, live = self.rebuiltLikeTheLiveRules(script)
-        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE, history.CHARGE])
-        self.assertEqual([(s[0], s[5]) for s in live], [(history.DISCHARGE, 1), (history.CHARGE, 2)])
+        for script in (full, powered):
+            self.startOver()
+            script()
+            self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
+            self.startOver()
+            with self.underOldRules():
+                script()
+            old = self.sessions()
+            self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+            with self.db() as db:
+                db.execute("delete from rules")
+            self.reopen()
+            self.assertEqual(self.sessions(), old)
+        self.assertNotIn("left as they were", self.errors.getvalue())
 
-    def testAFallInTheFirstMinuteMovesTheJoinedDischargesStart(self):
-        # the fall goes into the discharge the rise ended, which is still in its first minute, so it starts from the settled level
+    def testARiseInTheFirstMinuteOfADischargeKeepsTheChargeAndNamesTheMouse(self):
+        # live, the fall goes into the discharge the rise ended, which is still in its first minute, so it starts from the settled level, which its saved start can't show
         def script():
             self.event(0, 50)
             self.marker(5, history.ORIGIN_ASLEEP)
@@ -2742,9 +2765,18 @@ class RebuildTests(RecorderCase):
             self.event(11, 57)
             self.event(30, 46)
 
-        old, live = self.rebuiltLikeTheLiveRules(script)
+        script()
+        self.assertEqual([(s[0], s[3]) for s in self.sessions()], [(history.DISCHARGE, 46)])
+        self.startOver()
+        with self.underOldRules():
+            script()
+        old = self.sessions()
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertEqual([(s[0], s[3]) for s in live], [(history.DISCHARGE, 46)])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), old)
+        self.assertIn("on mouse " + KEY + " (1 charge)", self.errors.getvalue())
 
     def testTheRebuildReadsEachMousesReadingsOnce(self):
         # a history of years has thousands of charges, and reading the rows around each one again took 20 s on 1200 of them
@@ -2782,17 +2814,17 @@ class RebuildTests(RecorderCase):
 
     def testARiseThatFellBackInAnOpenDischargeCarriesItsSavedState(self):
         def script():
-            self.event(0, 60, power=0)
+            self.event(0, 60)
             self.event(1200, 59)
             self.marker(2000, history.ORIGIN_ASLEEP)
             self.marker(9000, history.ORIGIN_WAKE)
-            self.event(9001, 65, power=1)
-            self.event(9100, 62, power=1)
-            self.event(9200, 61, power=1)
+            self.event(9001, 65)
+            self.event(9100, 62)
+            self.event(9200, 61)
 
         old, live = self.rebuiltLikeTheLiveRules(script)
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
-        self.assertEqual([(s[0], s[2], s[5], s[6]) for s in live], [(history.DISCHARGE, None, 1, 5)])
+        self.assertEqual([(s[0], s[2], s[5], s[6]) for s in live], [(history.DISCHARGE, None, 0, 5)])
 
     def testRisesThatFellBackOneAfterAnotherAllJoinTheFirstDischarge(self):
         def script():
@@ -2853,6 +2885,172 @@ class RebuildTests(RecorderCase):
             old, live = self.rebuiltLikeTheLiveRules(script)
         self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
         self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+
+    def chargesKeptByTheRebuild(self):
+        before = [sessionId for sessionId, kind, startAt in self.sessionIds() if kind == history.CHARGE]
+        self.assertTrue(before)
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual([sessionId for sessionId, kind, startAt in self.sessionIds() if kind == history.CHARGE], before)
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def testAReadingFromALaterDischargeAmongTheRowsKeepsTheCharge(self):
+        # after the clock was set back, a later discharge's reading sits among the rows of the one the rise started, which never fell back while the live rules watched it
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.event(12000, 46)
+        self.event(12000, 46, power=2)
+        self.event(12500, 48, charging=1, power=2)
+        self.reopen()
+        self.event(9400, 43)
+        self.chargesKeptByTheRebuild()
+        self.startOver()
+        self.event(0, 100)
+        self.event(13000, 54)
+        self.reopen()
+        self.event(6000, 50)
+        self.marker(7000, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 55)
+        self.event(12000, 55, power=2)
+        self.event(12500, 56, charging=1, power=2)
+        self.reopen()
+        self.event(5000, 40)
+        self.chargesKeptByTheRebuild()
+        self.assertIn("took out 0 charges", self.errors.getvalue())
+
+    def testAReadingFromALaterDischargeDatedInsideTheRiseKeepsTheCharge(self):
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.event(13000, 46)
+        self.reopen()
+        self.event(11200, 46, power=2)
+        self.event(11500, 48, charging=1, power=2)
+        self.reopen()
+        self.event(9400, 43)
+        self.chargesKeptByTheRebuild()
+
+    def testNoStepIsLeftOnADeletedSession(self):
+        # the joined discharge saved a step after the clock was set back, dated past the readings the rebuild finds for it
+        with self.underOldRules():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9100, 43)
+            self.event(18000, 42)
+            self.reopen()
+            self.event(9500, 41)
+            self.event(9500, 41, charging=1, power=2)
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        self.assertEqual([kind for sessionId, kind, startAt in self.sessionIds()], [history.DISCHARGE, history.CHARGE])
+        with self.db() as db:
+            self.assertEqual(db.execute("select count(*) from steps where session not in (select id from sessions)").fetchone()[0], 0)
+            self.assertIn((18000, 43, 42), db.execute("select at - ?, fromPercent, toPercent from steps", (START,)).fetchall())
+
+    def testAClockSetBackInsideOneDischargeKeepsARiseThatHeld(self):
+        # the discharge the rise started held past REBOUND_SECONDS, and its later readings were dated back inside them
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.event(12000, 46)
+        self.reopen()
+        self.event(9400, 43)
+        self.event(13000, 42)
+        self.chargesKeptByTheRebuild()
+        self.startOver()
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.event(11200, 46)
+        self.reopen()
+        self.event(9400, 43)
+        self.event(12000, 42)
+        self.chargesKeptByTheRebuild()
+        self.reopen()
+        self.assertEqual([kind for sessionId, kind, startAt in self.sessionIds()], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+
+    def testARiseProvenByDropsThatFollowOnIsTakenOut(self):
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9050, 46)
+            self.event(9100, 44)
+
+        old, live = self.rebuiltLikeTheLiveRules(script)
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        self.assertEqual([s[0] for s in live], [history.DISCHARGE])
+
+    def testAGapBetweenTheDropsKeepsTheCharge(self):
+        # the live rules rejoin the rise through the gap, while the drop in progress went with it, so the saved drops can't show the fall
+        def script():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9050, 46)
+            self.marker(9060, history.ORIGIN_GAP)
+            self.event(9070, 46)
+            self.event(9100, 44)
+
+        script()
+        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
+        self.startOver()
+        with self.underOldRules():
+            script()
+        old = self.sessions()
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), old)
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def testAStepOfFiveOnAMouseOnceOffFivesStaysACharge(self):
+        # a reading off the steps of 5 anywhere in the history means the dates would have to say whether the live rules saw the mouse as coarse at the rise
+        with self.underOldRules():
+            self.event(0, 50)
+            self.event(1200, 45)
+            self.marker(2000, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 50)
+            self.event(12601, 45)
+            self.event(16201, 44)
+        old = self.sessions()
+        self.assertEqual([s[0] for s in old], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), old)
+
+    def testDischargesThatSavedDifferentPowersKeepTheChargeAndNameTheMouse(self):
+        with self.underOldRules():
+            self.event(0, 41)
+            self.marker(600, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 47)
+            self.event(9100, 44, power=2)
+            self.event(9200, 43, power=2)
+        old = self.sessions()
+        self.assertEqual([s[5] for s in old], [0, None, 2])
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.sessions(), old)
+        self.assertIn("left as they were", self.errors.getvalue())
+        self.assertIn("on mouse " + KEY + " (1 charge)", self.errors.getvalue())
 
     def testTheRebuildLeavesADischargeStartWhereTheClockPutIt(self):
         # the rows sorted by date start the discharge at the reading from the boot whose clock was behind, while it started at the first one that came in
