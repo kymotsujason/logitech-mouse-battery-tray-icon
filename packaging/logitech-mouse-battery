@@ -2,21 +2,27 @@
 # -B keeps a root run from leaving __pycache__ in the package's folder
 APP_DIR=/usr/share/logitech-mouse-battery
 
+usage() {
+    echo "Usage: logitech-mouse-battery [check | export | --version]" >&2
+    exit 2
+}
+
 case "$1" in
     "")
         exec /usr/bin/python3 -B -s "$APP_DIR/tray.py"
         ;;
     check)
+        [ "$#" -eq 1 ] || usage
         exec /usr/bin/python3 -B -s "$APP_DIR/check.py"
         ;;
     export)
+        [ "$#" -eq 1 ] || usage
         exec /usr/bin/python3 -B -s "$APP_DIR/exportHistory.py"
         ;;
     --version)
         sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' "$APP_DIR/version.py"
         ;;
     *)
-        echo "Usage: logitech-mouse-battery [check | export | --version]" >&2
-        exit 2
+        usage
         ;;
 esac
