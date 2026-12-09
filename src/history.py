@@ -7,6 +7,7 @@ import os
 import sqlite3
 import statistics
 import time
+import urllib.parse
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 
@@ -137,19 +138,43 @@ def rebuildBackup():
     return FILE_NAME + ".before-rebuild-" + str(RULES_VERSION)
 
 
-def checkCopy(path):
+def checkCopy(path, db):
     # a copy that fails its check is a reason to wait, never a sign the history itself is corrupt
+    expected = [db.execute("select count(*) from " + table).fetchone()[0] for table in ("sessions", "readings")]
+    # read only, so a copy that's gone fails instead of coming back as a new empty database
+    uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
     try:
-        copied = sqlite3.connect(path)
+        copied = sqlite3.connect(uri, uri=True)
         try:
             found = copied.execute("pragma quick_check").fetchall()
+            counted = [copied.execute("select count(*) from " + table).fetchone()[0] for table in ("sessions", "readings")] if found == [("ok",)] else None
         finally:
             copied.close()
+            # a read only connection can't take away the write log files it opened beside a copy in write ahead mode
+            for extension in ("-wal", "-shm"):
+                try:
+                    os.remove(path + extension)
+                except OSError:
+                    pass
     except sqlite3.Error as error:
-        return "the copy didn't pass its check: " + describe(error)
+        reason = describe(error)
+        if (str(error) and str(error) != reason):
+            reason += ", " + str(error)
+        return "the copy didn't pass its check: " + reason
     if (found != [("ok",)]):
-        return "the copy didn't pass its check: " + (str(found[0][0]).splitlines()[0] if found else "no answer")
+        return "the copy didn't pass its check: " + checkDetail(found)
+    if (counted != expected):
+        return "the copy didn't pass its check: it holds " + str(counted[0]) + " sessions and " + str(counted[1]) + " readings, while the history holds " + str(expected[0]) + " and " + str(expected[1])
     return None
+
+
+def checkDetail(found):
+    # quick_check heads its findings with the database's name, and the first line after that says what's wrong
+    lines = [line for row in found for line in str(row[0]).splitlines() if line.strip()]
+    details = [line for line in lines if not line.startswith("*** in database")]
+    if (details):
+        return details[0][:200]
+    return lines[0][:200] if lines else "no answer"
 
 
 def chargesOn(key, count):
@@ -413,11 +438,10 @@ class Store:
         return 0 if found is None else found[0]
 
     def backUp(self):
+        # the history passed its check as it opened, so even a corruption code here comes from the copy, which is a reason to wait and never to move the history aside
         try:
             problem = self.writeBackup()
-        except (OSError, MemoryError, sqlite3.Error) as error:
-            if (isCorruption(error)):
-                raise
+        except Exception as error:
             problem = describe(error)
         if (problem is not None):
             self.say("Couldn't keep a copy of the history before working out its charges again (" + problem + "), so that waits until the history opens again")
@@ -447,9 +471,12 @@ class Store:
         try:
             self.copyInto(partial)
             # a read error part way through mustn't leave a broken copy as the only history from before the rebuild, so only a copy that passes its check takes the name
-            problem = checkCopy(partial)
+            problem = checkCopy(partial, self.db)
             if (problem is not None):
-                os.remove(partial)
+                try:
+                    os.remove(partial)
+                except FileNotFoundError:
+                    pass
                 return problem
             copy = os.open(partial, os.O_RDONLY)
             try:
@@ -472,11 +499,12 @@ class Store:
         return None
 
     def copyInto(self, path):
-        # a copy a crash left behind would be opened as a database instead of written over
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+        # a copy a crash left behind would be opened as a database instead of written over, and its journal or write log would be played into the new one
+        for extension in ("", "-journal", "-wal", "-shm"):
+            try:
+                os.remove(path + extension)
+            except FileNotFoundError:
+                pass
         target = sqlite3.connect(path)
         try:
             self.db.backup(target)

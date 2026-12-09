@@ -3290,7 +3290,7 @@ class RebuildTests(RecorderCase):
             f.seek(36)
             f.write((7).to_bytes(4, "big"))
 
-        for damage, reported in ((brokenPage, "SQLITE_CORRUPT"), (wrongFreelist, "*** in database main ***")):
+        for damage, reported in ((brokenPage, "SQLITE_CORRUPT, database disk image is malformed"), (wrongFreelist, "Freelist: size is 0 but should be 7")):
             def damaged(store, path):
                 copyInto(store, path)
                 with open(path, "r+b") as f:
@@ -3431,6 +3431,72 @@ class RebuildTests(RecorderCase):
             self.reopen()
         self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
         self.assertIsNone(self.rulesVersion())
+
+    def testACorruptionCodeFromTheCopyKeepsTheHistoryOpenAndPutsTheRebuildOff(self):
+        # the history passed its check as it opened, so a corruption code while copying it comes from the copy
+        self.oldRules()
+        before = self.sessions()
+        rows = set(self.rows())
+        connect = sqlite3.connect
+
+        def damagedCopy(name, *args, **kwargs):
+            if (str(name).endswith(".partial")):
+                with open(name, "wb") as f:
+                    f.write(b"x" * 4096)
+            return connect(name, *args, **kwargs)
+        with mock.patch.object(sqlite3, "connect", damagedCopy):
+            self.reopen()
+        self.assertTrue(self.recorder.available())
+        self.assertEqual(self.sessions(), before)
+        self.assertLessEqual(rows, set(self.rows()))
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("(SQLITE_NOTADB), so that waits", self.errors.getvalue())
+        self.assertNotIn("corrupt", self.errors.getvalue())
+        self.assertEqual(sorted(name for name in os.listdir(self.folder) if "broken" in name or "before-rebuild" in name), [])
+        self.event(17400, 97)
+        self.assertEqual(self.rows()[-1][2], 97)
+        self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def testAnEmptyOrMissingCopyPutsTheRebuildOff(self):
+        copyInto = history.Store.copyInto
+
+        def emptied(path):
+            os.truncate(path, 0)
+
+        for spoil, reported in ((emptied, "no such table: sessions"), (os.remove, "unable to open database file")):
+            def spoiled(store, path):
+                copyInto(store, path)
+                spoil(path)
+            self.startOver()
+            self.oldRules()
+            before = self.sessions()
+            with mock.patch.object(history.Store, "copyInto", spoiled):
+                self.reopen()
+            self.assertEqual(self.sessions(), before)
+            self.assertIsNone(self.rulesVersion())
+            self.assertIn("the copy didn't pass its check: ", self.errors.getvalue())
+            self.assertIn(reported + "), so that waits", self.errors.getvalue())
+            self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
+
+    def testACopyMissingRowsPutsTheRebuildOff(self):
+        copyInto = history.Store.copyInto
+
+        def short(store, path):
+            copyInto(store, path)
+            copied = sqlite3.connect(path)
+            try:
+                with copied:
+                    copied.execute("delete from sessions where id = (select max(id) from sessions)")
+            finally:
+                copied.close()
+        self.oldRules()
+        before = self.sessions()
+        with mock.patch.object(history.Store, "copyInto", short):
+            self.reopen()
+        self.assertEqual(self.sessions(), before)
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("the copy didn't pass its check: it holds", self.errors.getvalue())
 
 
 class CoarseEstimateTests(RecorderCase):
