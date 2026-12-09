@@ -28,12 +28,14 @@ READ_ALL_BURST = 5
 READ_ALL_REFILL_SECONDS = serviceState.READ_ALL_REFILL_SECONDS
 READ_ALL_LIMITED = serviceState.READ_ALL_LIMITED
 CALLER_UNKNOWN = serviceState.CALLER_UNKNOWN
+EXPORT_FILE_TEXT = "The export goes to an empty regular file open for writing."
 
 
 def writableFile(handle):
-    # only a regular file open for writing is taken, since a pipe or a socket could take the copy as slowly as its reader likes
+    # only an empty regular file open for writing is taken, since a pipe or a socket could take the copy as slowly as its reader likes, and a copy after other bytes wouldn't open
     try:
-        if (not stat.S_ISREG(os.fstat(handle).st_mode)):
+        found = os.fstat(handle)
+        if (not stat.S_ISREG(found.st_mode) or found.st_size != 0):
             return False
         return (fcntl.fcntl(handle, fcntl.F_GETFL) & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)
     except OSError:
@@ -41,30 +43,36 @@ def writableFile(handle):
 
 
 def writeAll(handle, data):
+    # the copy starts at the file's start whatever the descriptor's offset, so it opens as a database
     view = memoryview(data)
-    while (view):
-        view = view[os.write(handle, view):]
+    offset = 0
+    while (offset < len(view)):
+        offset += os.pwrite(handle, view[offset:], offset)
 
 
 class ExportWriter(QObject):
     # the adaptor relays its own signals onto the bus, so the writer's end comes back through an object of its own
-    finished = pyqtSignal(object, bool)
+    finished = pyqtSignal(object)
 
-    def start(self, handle, data, message):
-        # the file can sit on a slow or hung filesystem, so the copy is written away from the event loop, and a daemon thread never holds up a stop
-        thread = threading.Thread(target=self.write, args=(handle, data, message), daemon=True)
+    def start(self, handle, data, replies):
+        # the file can sit on a slow or hung filesystem, so it's checked and the copy written away from the event loop, and a daemon thread never holds up a stop
+        thread = threading.Thread(target=self.write, args=(handle, data, replies), daemon=True)
         thread.start()
 
-    def write(self, handle, data, message):
+    def write(self, handle, data, replies):
+        written, refused, failed = replies
         try:
-            writeAll(handle, data)
-            written = True
+            if (not writableFile(handle)):
+                reply = refused
+            else:
+                writeAll(handle, data)
+                reply = written
         except OSError as error:
             printLine("Couldn't write an exported history: " + str(error))
-            written = False
+            reply = failed
         finally:
             os.close(handle)
-        self.finished.emit(message, written)
+        self.finished.emit(reply)
 
 
 @pyqtClassInfo("D-Bus Interface", serviceState.INTERFACE)
@@ -185,8 +193,8 @@ class BatteryService(QDBusAbstractAdaptor):
         if (caller is None):
             self.refuse(message, CALLER_UNKNOWN, "Couldn't tell which account asked for the export.")
             return
-        if (not handle.isValid() or not writableFile(handle.fileDescriptor())):
-            self.refuse(message, serviceState.INVALID_ARGS, "The export goes to a regular file open for writing.")
+        if (not handle.isValid()):
+            self.refuse(message, serviceState.INVALID_ARGS, EXPORT_FILE_TEXT)
             return
         if (self.exporting):
             self.refuse(message, READ_ALL_LIMITED, "Another export is still being written.")
@@ -212,12 +220,13 @@ class BatteryService(QDBusAbstractAdaptor):
             return
         message.setDelayedReply(True)
         self.exporting = True
-        # Qt frees the message once the slot returns, so the writer carries both answers instead of the message
-        self.exportWriter.start(copy, data, (message.createReply(), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file.")))
+        # Qt frees the message once the slot returns, so the writer carries every answer instead of the message
+        replies = (message.createReply(), message.createErrorReply(serviceState.INVALID_ARGS, EXPORT_FILE_TEXT), message.createErrorReply(serviceState.EXPORT_FAILED, "Couldn't write the history to the file."))
+        self.exportWriter.start(copy, data, replies)
 
-    def onExported(self, replies, written):
+    def onExported(self, reply):
         self.exporting = False
-        self.bus.send(replies[0] if written else replies[1])
+        self.bus.send(reply)
 
     def refuse(self, message, name, text):
         # an empty reply would look like a read that ran, so a caller couldn't tell its readings may be old

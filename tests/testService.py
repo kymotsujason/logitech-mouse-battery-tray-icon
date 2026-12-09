@@ -7,6 +7,7 @@ import signal
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -677,6 +678,46 @@ class HistoryServiceTests(unittest.TestCase):
     def testAnExportWhileAnotherIsWritingIsRefused(self):
         self.served[1].exporting = True
         self.assertEqual(self.export()[0], serviceState.READ_ALL_LIMITED)
+
+    def testABusyExportIsRefusedBeforeTheFileIsTouched(self):
+        self.served[1].exporting = True
+        with mock.patch.object(service, "writableFile", wraps=service.writableFile) as check:
+            self.assertEqual(self.export()[0], serviceState.READ_ALL_LIMITED)
+        self.assertEqual(check.call_count, 0)
+
+    def testTheExportsFileIsCheckedAwayFromTheEventLoop(self):
+        # a file on a hung filesystem would hold battery events and every other call while it's checked
+        threads = []
+        check = service.writableFile
+
+        def checkOnThread(handle):
+            threads.append(threading.current_thread())
+            return check(handle)
+
+        with mock.patch.object(service, "writableFile", side_effect=checkOnThread):
+            self.assertEqual(self.export()[0], [])
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
+
+    def testExportRefusesAFileThatAlreadyHoldsSomething(self):
+        path = os.path.join(self.folder, "export.sqlite3")
+        with open(path, "wb") as file:
+            file.write(b"prefix")
+        self.assertEqual(self.export(os.O_WRONLY)[0], serviceState.INVALID_ARGS)
+        with open(path, "rb") as file:
+            self.assertEqual(file.read(), b"prefix")
+
+    def testTheCopyStartsAtTheFilesStartWhateverItsOffset(self):
+        path = os.path.join(self.folder, "export.sqlite3")
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.lseek(handle, 6, os.SEEK_SET)
+            answer = self.caller.call("ExportHistory", arguments=[QDBusUnixFileDescriptor(handle)])
+        finally:
+            os.close(handle)
+        self.assertEqual(answer, [])
+        with open(path, "rb") as file:
+            self.assertEqual(file.read(16), b"SQLite format 3\x00")
 
     def testReadSilentReadsOnlyMiceThatDontReportOnTheirOwn(self):
         device = self.startWithMouse()
