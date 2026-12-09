@@ -348,6 +348,17 @@ class FigureTests(unittest.TestCase):
                 self.assertIn(result.lines[0].text, health.CAPABILITY_TEXTS)
                 self.assertIsNone(result.timeLeft)
 
+    def testTheOpenDischargesDropsGiveNoTimeLeftWhileTheBoxSaysDrainCantBeMeasured(self):
+        for largeSteps in (True, False):
+            with self.subTest(largeSteps=largeSteps):
+                value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": largeSteps}, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": 12.0, "count": 5}, wakeSupport=False)
+                result = health.assess(value, reading(40), NOW)
+                self.assertIn(result.lines[0].text, health.CAPABILITY_TEXTS)
+                self.assertIsNone(result.timeLeft)
+                # charging keeps its time to full, since the message is about drain alone
+                value["open"] = {"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.4, "count": 3}
+                self.assertEqual(health.assess(value, reading(45, hidpp.CHARGING_CHARGING), NOW).timeToFull, 22.0)
+
     def testALargeStepsMouseGetsTimeToFullFromItsPastCharges(self):
         value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.2, "count": 4, "power": 1}, chargeProfile=[[1, [[70, 1.0], [80, 3.0]]]])
         # 75 to 79 at a minute a point, then 80 to 99 at 3, the 90s taking the nearest range's figure

@@ -326,7 +326,8 @@ def openFigures(summary, reading, now, drainShown=True):
         if (profiled is not None):
             return (None, profiled)
     if (opened is not None and opened["median"] is not None):
-        if (opened["kind"] == DISCHARGE and reading.charging not in hidpp.EXTERNAL_POWER and opened["count"] >= TIME_LEFT_DROPS):
+        # a time left next to a message saying drain can't be measured would contradict it, the same as the use line
+        if (opened["kind"] == DISCHARGE and drainShown and reading.charging not in hidpp.EXTERNAL_POWER and opened["count"] >= TIME_LEFT_DROPS):
             return (opened["median"] * reading.percent, None)
         if (opened["kind"] == CHARGE and charging and opened["count"] >= TIME_TO_FULL_RISES):
             return (None, opened["median"] * (100 - reading.percent))
