@@ -3307,6 +3307,22 @@ class SummaryTests(RecorderCase):
         self.assertEqual([slot[1:3] for slot in month if slot[1] is not None], [[70, 93]])
         self.assertEqual(len(self.recorder.levels(KEY, "day")["slots"]), 48)
 
+    def testTheSmoothMonthKeepsARoughLevelTheWayTheYearDoes(self):
+        self.clock.now = START + 8 * 3600
+        session = self.addSession(history.DISCHARGE, 0, None, 90, None)
+        for hour, percent in enumerate((90, 85, 80, 75, 70)):
+            self.addReadingRow(hour * 3600, percent=percent)
+            self.addReadingRow(hour * 3600 + 1800, history.ORIGIN_READ, percent=percent)
+            if (hour > 0):
+                self.addStep(session, history.DISCHARGE, hour * 3600, 12.0, percent + 5, percent, unbroken=0)
+        # a reading with only a rough level still says where the mouse stood
+        with self.recorder.store.transaction():
+            self.database.execute("insert into readings (mouseId, at, seq, percent, level, charging, power, origin) values (1, ?, 0, null, 'critical', 0, 0, ?)", (START + 5 * 3600, history.ORIGIN_EVENT))
+        month = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[1:3] for slot in month if slot[1] is not None], [[10, 93]])
+        year = self.recorder.levels(KEY, "year")["slots"]
+        self.assertEqual([slot[1] for slot in year if slot[1] is not None], [10])
+
     def testThreeDropsInFivesArentEnoughToSmooth(self):
         self.clock.now = START + 8 * 3600
         session = self.addSession(history.DISCHARGE, 0, None, 90, None)

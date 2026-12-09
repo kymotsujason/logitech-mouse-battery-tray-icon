@@ -2229,9 +2229,18 @@ def smoothRows(db, mouseId, start, end):
     return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts) for (at, origin, percent, level, millivolts, charging), value in zip(rows, smoothed)]
 
 
+def rowValue(percent, level, millivolts):
+    # the same as VALUE_SQL, so a reading with only a rough level or a voltage counts in the smooth month the way it does in the other long ranges
+    if (percent is not None):
+        return percent
+    if (level is not None):
+        return hidpp.LEVEL_HEIGHTS.get(level)
+    return millivolts
+
+
 def smoothSpanSlots(db, mouseId, edges):
     start = edges[0][0] - SMOOTH_LOOKBACK_SECONDS
-    before = db.execute("select origin, percent from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start)).fetchone()
+    before = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start)).fetchone()
     rows = smoothRows(db, mouseId, start, edges[-1][1])
     carried = None if before is None or before[0] == ORIGIN_GAP else before[1]
     slots = []
@@ -2242,15 +2251,15 @@ def smoothSpanSlots(db, mouseId, edges):
             if (rows[index][1] == ORIGIN_GAP):
                 carried = None
             elif (rows[index][1] in READING_ORIGINS):
-                carried = rows[index][2]
+                carried = rowValue(*rows[index][2:5])
             index += 1
         values = [] if carried is None else [carried]
         while (index < len(rows) and rows[index][0] < limit):
             if (rows[index][1] == ORIGIN_GAP):
                 carried = None
             elif (rows[index][1] in READING_ORIGINS):
-                # a reading with no percent leaves the level unknown after it, and like the other long ranges it adds nothing to the slot's lowest and highest
-                carried = rows[index][2]
+                # a reading with no percent, level, or voltage leaves the level unknown after it, and adds nothing to the slot's lowest and highest
+                carried = rowValue(*rows[index][2:5])
                 if (carried is not None):
                     values.append(carried)
             index += 1
