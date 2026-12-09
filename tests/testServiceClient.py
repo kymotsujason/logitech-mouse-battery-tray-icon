@@ -861,7 +861,7 @@ class ExportTests(unittest.TestCase):
         QTest.qWait(50)
         self.assertEqual(len(self.answers), 1)
         self.assertIsNone(self.answers[0][0])
-        self.assertTrue(self.answers[0][1].startswith("Couldn't make the file to save the history in. No such file or directory"))
+        self.assertTrue(self.answers[0][1].startswith("Couldn't make the file to save the history in. " + os.strerror(errno.ENOENT)))
 
     def testAnUnknownErrorNamesItself(self):
         self.assertEqual(serviceClient.exportErrorText("org.example.Odd"), "Couldn't reach the battery service (org.example.Odd).")
