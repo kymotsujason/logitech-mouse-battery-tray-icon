@@ -221,6 +221,20 @@ class LineTests(unittest.TestCase):
         self.assertEqual(kind, health.DRAIN)
         self.assertTrue(text.startswith(health.LARGE_STEPS_LEAD + "A charge lasts about 20% less"))
 
+    def testTheEstimateWordingSurvivesAnAlertAndTheLineLimit(self):
+        monthly = [{"month": "2026-10", "drain": 25.0, "charge": [[2, 0.42]], "drained": 0, "sessions": 1}]
+        lastCharge = {"kind": 1, "startAt": NOW - 3600, "endAt": NOW, "startPercent": 20, "endPercent": 100, "power": 2, "readingCount": 40, "slowCount": 0, "errorCount": 0, "inferred": 0}
+        ready = summary(lastError=NOW, drain={"buckets": readyBuckets((80, 70, 60), 30.0, (30.0, 30.0, 30.0)), "largeSteps": True})
+        lines = self.lines(ready)[0]
+        self.assertEqual(lines[0], (health.ALERT, health.CHARGING_ERROR_TEXT))
+        self.assertEqual(lines[1], (health.INFO, health.LARGE_STEPS_LEAD.strip()))
+        withUse = summary(monthly=monthly, lastError=NOW, drain={"buckets": readyBuckets((80, 70, 60), 30.0, (30.0, 30.0, 30.0)), "largeSteps": True})
+        self.assertEqual(self.lines(withUse)[0][1], (health.INFO, health.LARGE_STEPS_LEAD + "A full charge gives about 42 hours of use."))
+        early = summary(monthly=monthly, lastCharge=lastCharge, drain={"buckets": earlyBuckets((80, 70, 60), 30.0, (29.0, 30.0, 31.0)), "largeSteps": True})
+        lines = self.lines(early)[0]
+        self.assertEqual([kind for kind, text in lines], [health.GOOD, health.INFO, health.INFO])
+        self.assertTrue(lines[0][1].startswith(health.LARGE_STEPS_LEAD))
+
     def testTheCapabilityMessagesComeInTheirOrder(self):
         rough = hidpp.BatteryReading(None, 0, level="good")
         voltage = hidpp.BatteryReading(None, 0, millivolts=3850)

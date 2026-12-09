@@ -254,12 +254,6 @@ def healthLines(summary, reading, now):
     message = capabilityMessage(summary, reading)
     if (message is None and (drainStage is None or drainStage[1])):
         message = drainMessage(summary, reading, use is not None)
-    # the learning lines carry the estimate wording themselves, so a ready check has to say it on its own verdict
-    if (message is None and summary["drain"].get("largeSteps")):
-        for index, line in enumerate(lines):
-            if (line.kind != ALERT):
-                lines[index] = Line(line.kind, LARGE_STEPS_LEAD + line.text)
-                break
     capability = message is not None and message.text in CAPABILITY_TEXTS
     # a capability message explains the figures that are missing, so it comes before the ones that are there
     if (capability):
@@ -273,7 +267,16 @@ def healthLines(summary, reading, now):
     # how long the wear check still needs matters less than the figures already measured, so it's the first to go when lines run out
     if (message is not None and not capability):
         lines.append(message)
-    return lines[:3], readyRanges, not capability
+    lines = lines[:3]
+    # the estimate wording goes on after the lines are chosen, since an alert or the three line limit can drop the learning line that carries it
+    if (summary["drain"].get("largeSteps") and not any(line.text.startswith(LARGE_STEPS_LEAD) or line.text in CAPABILITY_TEXTS for line in lines)):
+        for index, line in enumerate(lines):
+            if (line.kind != ALERT):
+                lines[index] = Line(line.kind, LARGE_STEPS_LEAD + line.text)
+                break
+        else:
+            lines.append(Line(INFO, LARGE_STEPS_LEAD.strip()))
+    return lines, readyRanges, not capability
 
 
 def symbolFor(line):
