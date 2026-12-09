@@ -64,6 +64,7 @@ CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 FAILED_OPEN = "open"
 FAILED_SAVE = "save"
 FAILED_READ = "read"
+FAILED_EXPORT = "export"
 FAILED_BUDGET = "budget "
 FAILED_NEW_MICE = "new mice"
 
@@ -1348,9 +1349,9 @@ class Recorder(QObject):
             if (isCorruption(error)):
                 self.markCorrupt(error)
             else:
-                self.store.say("Couldn't read the history: " + describe(error), FAILED_READ)
+                self.store.say("Couldn't copy the history for an export: " + describe(error), FAILED_EXPORT)
             raise HistoryUnavailable() from error
-        self.store.works(FAILED_READ, "The history can be read again")
+        self.store.works(FAILED_EXPORT, "The history can be copied for an export again")
         return data
 
     def claim(self, entry, source):

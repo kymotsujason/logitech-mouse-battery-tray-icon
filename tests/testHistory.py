@@ -297,6 +297,19 @@ class StoreTests(RecorderCase):
             self.recorder.summary(KEY)
         self.assertEqual(self.errors.getvalue().splitlines(), ["Couldn't read the history: disk I/O error", "The history can be read again"] * 2)
 
+    def testASummaryReadDoesntReportTheExportRecovering(self):
+        def failing(*args):
+            raise sqlite3.OperationalError("disk I/O error")
+        with mock.patch.object(self.recorder.store, "snapshot", failing):
+            with self.assertRaises(history.HistoryUnavailable):
+                self.recorder.export()
+            self.recorder.summary(KEY)
+            with self.assertRaises(history.HistoryUnavailable):
+                self.recorder.export()
+        self.assertEqual(self.errors.getvalue().splitlines(), ["Couldn't copy the history for an export: disk I/O error"])
+        self.recorder.export()
+        self.assertEqual(self.errors.getvalue().splitlines(), ["Couldn't copy the history for an export: disk I/O error", "The history can be copied for an export again"])
+
     def testCorruptionDuringARunStopsTheHistoryAndAsksForTheFullCheck(self):
         self.event(0, 50)
         self.recorder.store.markCorrupt(history.CorruptHistory("test"))
