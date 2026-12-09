@@ -2917,9 +2917,14 @@ class SmoothTests(unittest.TestCase):
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 85.0, 82.5])
 
     def testASleepHoldsTheLevel(self):
-        rows = [(0, history.ORIGIN_EVENT, 85, 0), (600, history.ORIGIN_ASLEEP, None, None), (10000, history.ORIGIN_WAKE, None, None), (10000, history.ORIGIN_READ, 85, 0), (10600, history.ORIGIN_EVENT, 80, 0), (11000, history.ORIGIN_GAP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20600, history.ORIGIN_EVENT, 75, 0)]
-        # the 80 step took 1000 awake seconds, so the 85 before it falls a point every 200, and nothing falls while asleep or unwatched
+        rows = [(0, history.ORIGIN_EVENT, 85, 0), (600, history.ORIGIN_ASLEEP, None, None), (10000, history.ORIGIN_WAKE, None, None), (10000, history.ORIGIN_READ, 85, 0), (10600, history.ORIGIN_EVENT, 80, 0), (11000, history.ORIGIN_ASLEEP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20600, history.ORIGIN_EVENT, 75, 0)]
+        # the 80 step took 1000 awake seconds, so the 85 before it falls a point every 200, and nothing falls while asleep
         self.assertEqual(history.smoothPercents(rows), [87.5, None, None, 85.5, 82.5, None, 80.5, 77.5])
+
+    def testAStepGoesOnAfterAGapAtTheSameLevelAsTwoParts(self):
+        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0), (7560, history.ORIGIN_READ, 80, 0), (7600, history.ORIGIN_GAP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20360, history.ORIGIN_EVENT, 75, 0), (23960, history.ORIGIN_EVENT, 70, 0)]
+        # the mouse may have been used while nobody watched, so the 80 before the gap falls from its top and the 80 after it towards its bottom, each at the measured 720 seconds a point
+        self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 82.0, None, 78.0, 77.5, 72.5])
 
     def testAStepLeftAcrossAMarkerFallsAtTheMeasuredPace(self):
         for marker in (history.ORIGIN_GAP, history.ORIGIN_ASLEEP, history.ORIGIN_WAKE):
@@ -3132,6 +3137,31 @@ class SummaryTests(RecorderCase):
             self.addReadingRow(at, percent=percent)
         estimates, drops = history.largeStepFigures(self.database, 1)
         self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (70, 12.0)])
+
+    def testAStepThatGoesOnAcrossAGapAtTheSameLevelIsntWhole(self):
+        self.addSession(history.DISCHARGE, 0, 21202, 90, 65)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        for at, percent in ((0, 90), (3600, 85), (7200, 80)):
+            self.addReadingRow(at, percent=percent)
+        # the mouse was away and came back at the same level, so the time it spent on the 80 away wasn't watched
+        self.addReadingRow(7201, history.ORIGIN_GAP)
+        for at, percent in ((14000, 80), (14002, 75), (17602, 70), (21202, 65)):
+            self.addReadingRow(at, percent=percent)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (75, 12.0), (70, 12.0)])
+
+    def testAStepGoesOnAcrossASleepAtTheSameLevel(self):
+        self.addSession(history.DISCHARGE, 0, 17999, 90, 70)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        for at, percent in ((0, 90), (3600, 85), (5400, 85)):
+            self.addReadingRow(at, percent=percent)
+        # a step of 5 nearly always spans a sleep, so one at the same level after it is still whole
+        self.addReadingRow(5401, history.ORIGIN_ASLEEP)
+        self.addReadingRow(9000, history.ORIGIN_WAKE)
+        for at, percent in ((9000, 85), (10799, 80), (14399, 75), (17999, 70)):
+            self.addReadingRow(at, percent=percent)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(85, 12.0), (80, 12.0), (75, 12.0)])
 
     def testALargeStepsMouseThatDoesntShowItsWakesGetsNoDrainFigures(self):
         with self.recorder.store.transaction():

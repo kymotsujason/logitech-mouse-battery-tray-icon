@@ -2148,15 +2148,19 @@ def stepRuns(rows):
             since = at
     runs = []
     marked = False
+    gapped = False
     for index, (at, origin, percent, charging) in enumerate(rows):
         if (origin in MARKER_ORIGINS):
             marked = True
+            gapped = gapped or origin == ORIGIN_GAP
             continue
         if (origin not in READING_ORIGINS or percent is None):
             continue
-        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+        # a step of 5 nearly always spans a sleep, so the same level after one goes on, while after a gap the mouse may have been used where nothing watched it, the same as a gap ends a live step
+        if (runs and not gapped and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
             marked = False
             continue
+        gapped = False
         # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
         runs.append({"start": index, "percent": percent, "charging": bool(charging), "unseen": marked})
         marked = False
