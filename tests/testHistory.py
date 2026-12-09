@@ -2,6 +2,7 @@ import contextlib
 import gc
 import io
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -3311,7 +3312,8 @@ class RebuildTests(RecorderCase):
             f.seek(36)
             f.write((7).to_bytes(4, "big"))
 
-        for damage, reported in ((brokenPage, "SQLITE_CORRUPT, database disk image is malformed"), (wrongFreelist, "Freelist: size is 0 but should be 7")):
+        # SQLite 3.40 on Debian 12 starts the freelist finding with "Main freelist", and newer ones with "Freelist"
+        for damage, reported in ((brokenPage, re.escape("SQLITE_CORRUPT, database disk image is malformed")), (wrongFreelist, "(Main f|F)reelist: size is 0 but should be 7")):
             def damaged(store, path):
                 copyInto(store, path)
                 with open(path, "r+b") as f:
@@ -3324,7 +3326,7 @@ class RebuildTests(RecorderCase):
                 self.reopen()
             self.assertEqual(self.sessions(), before)
             self.assertIsNone(self.rulesVersion())
-            self.assertIn("the copy didn't pass its check: " + reported + "), so that waits", self.errors.getvalue())
+            self.assertRegex(self.errors.getvalue(), re.escape("the copy didn't pass its check: ") + reported + re.escape("), so that waits"))
             self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
             self.event(17400, 97)
             self.assertEqual(self.rows()[-1][2], 97)
