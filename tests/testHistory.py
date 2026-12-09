@@ -3352,6 +3352,20 @@ class CoarseEstimateTests(RecorderCase):
     def estimates(self):
         return history.largeStepFigures(self.recorder.store.db, 1)[0]
 
+    def wholeSteps(self):
+        return [(percent, round(minutes, 3)) for session, percent, minutes in history.largeStepFigures(self.recorder.store.db, 1)[1]]
+
+    def testTheSettleWaitStartsWhenTheMouseLeavesTheDock(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        self.event(5, 95, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.event(100, 100, charging=hidpp.CHARGING_FULL, power=2)
+        # eight hours full on the dock, then a step of 5 every 10 minutes off it
+        self.event(28900, 100)
+        for i in range(1, 7):
+            self.event(28900 + 600 * i, 100 - 5 * i)
+        # the drops in the first half hour off the dock are the level settling, however long it sat full before
+        self.assertEqual(self.wholeSteps(), [(85, 2.0), (80, 2.0), (75, 2.0)])
+
     def testTimeOnTheDockAtFullIsntBatteryUse(self):
         self.marker(0, history.ORIGIN_WAKE)
         self.event(5, 95, charging=hidpp.CHARGING_CHARGING, power=2)

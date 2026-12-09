@@ -2257,6 +2257,8 @@ def stepRuns(rows, settleFrom=None):
     previous = None
     lowest = None
     settled = settleFrom
+    # the level settles again after time on power, the same as at a discharge's start, and a docked full mouse saves nothing until it leaves, so the wait starts at the first reading back on battery
+    powered = False
     for index, (at, origin, percent, charging, power) in enumerate(rows):
         if (origin in MARKER_ORIGINS):
             marked = True
@@ -2266,8 +2268,10 @@ def stepRuns(rows, settleFrom=None):
             continue
         battery = onBattery(charging, power)
         if (not battery):
-            # the level settles again after time on power, the same as at a discharge's start
+            powered = True
+        elif (powered):
             settled = at
+            powered = False
         if (percent is None):
             if (not battery):
                 # a charger with no percent still ends the level held before it
