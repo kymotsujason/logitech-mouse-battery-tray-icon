@@ -2848,6 +2848,35 @@ class RebuildTests(RecorderCase):
         self.event(17400, 97)
         self.assertEqual(self.rows()[-1][2], 97)
 
+    def testAPythonWithoutSerializeStillKeepsTheHistoryBeforeTheRebuild(self):
+        # a Python built against a SQLite without the serialize API has no Connection.serialize
+        self.oldRules()
+        before = self.sessions()
+        connect = sqlite3.connect
+
+        class WithoutSerialize:
+            def __init__(self, *args, **kwargs):
+                self.real = connect(*args, **kwargs)
+
+            def execute(self, *args):
+                return self.real.execute(*args)
+
+            def backup(self, target, **kwargs):
+                return self.real.backup(target.real, **kwargs)
+
+            def close(self):
+                self.real.close()
+        with mock.patch.object(sqlite3, "connect", WithoutSerialize):
+            self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        backup = connect(os.path.join(self.folder, history.REBUILD_BACKUP))
+        try:
+            kept = backup.execute("select kind, startAt - ?, endAt - ?, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions order by id", (START, START)).fetchall()
+        finally:
+            backup.close()
+        self.assertEqual(kept, before)
+        self.assertEqual(sorted(name for name in os.listdir(self.folder) if "partial" in name), [])
+
     def testACopyThatRunsOutOfMemoryNamesTheError(self):
         self.oldRules()
         self.reopenUnserializable(MemoryError())

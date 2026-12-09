@@ -387,7 +387,8 @@ class Store:
 
     def backUp(self):
         try:
-            self.writeBackup(self.db.serialize())
+            # SQLite can be built without its serialize API, which leaves Python's connection without serialize, while the backup API is always there
+            self.writeBackup(self.db.serialize() if hasattr(self.db, "serialize") else None)
         except (OSError, MemoryError, sqlite3.Error) as error:
             if (isCorruption(error)):
                 raise
@@ -399,10 +400,16 @@ class Store:
         # written beside the history and moved into place, so a crash never leaves half a copy under the name
         partial = self.path(".before-rebuild.partial")
         try:
-            with open(partial, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
+            if (data is None):
+                self.copyInto(partial)
+            else:
+                with open(partial, "wb") as f:
+                    f.write(data)
+            copy = os.open(partial, os.O_RDONLY)
+            try:
+                os.fsync(copy)
+            finally:
+                os.close(copy)
             os.replace(partial, os.path.join(self.folder, REBUILD_BACKUP))
             # the new name is only on the disk once the folder is, and a power loss mustn't keep the rebuild's commit without it
             folder = os.open(self.folder, os.O_RDONLY)
@@ -416,6 +423,18 @@ class Store:
             except OSError:
                 pass
             raise
+
+    def copyInto(self, path):
+        # a copy a crash left behind would be opened as a database instead of written over
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        target = sqlite3.connect(path)
+        try:
+            self.db.backup(target)
+        finally:
+            target.close()
 
     def rebuild(self):
         # a transaction of its own after the catch up, so a rebuild that fails only waits until the history opens again, while it opens and keeps saving
