@@ -60,7 +60,7 @@ The health box leads with what it has already measured, such as how many hours a
 
 "Check whether mice are asleep" reads the mice the battery service reads itself every 30 seconds, every minute, or every 5 minutes, so the icon turns gray soon after one sleeps. A mouse read through UPower updates on its own and shows as asleep when its link drops. The check is off unless you turn it on.
 
-The battery service saves the history in `/var/lib/logitech-mouse-battery/history.sqlite3`, about 20 MB after 10 years of heavy use. Any account on the computer can read it, as it can read the battery levels, and it shows when each mouse was in use. A mouse that doesn't give a serial number gets no history.
+The battery service saves the history in `/var/lib/logitech-mouse-battery/history.sqlite3`, about 20 MB after 10 years of heavy use. Any account on the computer can read it, as it can read the battery levels, and it shows when each mouse was in use. A mouse that doesn't give a serial number gets no history. When an update changes how charges are worked out, the service works the history out again at its next start and keeps the old one beside it as `history.sqlite3.before-rebuild`.
 
 ## Which mice work
 

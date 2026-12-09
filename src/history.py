@@ -7,7 +7,7 @@ import os
 import sqlite3
 import statistics
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -19,6 +19,9 @@ FILE_NAME = "history.sqlite3"
 # corruption found during a run leaves this beside the database, so the next start runs the full check, since quick_check doesn't compare indexes with their tables
 INTEGRITY_FLAG = "history.check-integrity"
 SCHEMA_VERSION = 1
+# raise this when a release changes how sessions or steps are worked out from the readings, so a history saved under the old rules is worked out again at its next open
+RULES_VERSION = 1
+REBUILD_BACKUP = FILE_NAME + ".before-rebuild"
 OPEN_RETRY_SECONDS = 600
 # a history that turns corrupt this often in one run is left closed until the next start, so a failing disk can't fill the folder with broken copies
 CORRUPT_REOPENS = 3
@@ -217,6 +220,7 @@ class Store:
         # a history that kept turning corrupt serves none until the next start
         self.brokenThisRun = False
         self.corruptCount = 0
+        self.rebuilds = 0
         # corruption found during a run runs the full check at the reopen, even when the flag file couldn't be written
         self.checkFully = False
         self.lastAttempt = None
@@ -349,6 +353,9 @@ class Store:
     def catchUp(self):
         self.catchUpAt = self.monotonic()
         try:
+            old = self.rulesVersion() < RULES_VERSION
+            # a history with no sessions has nothing a rebuild could change, so it only takes the current version
+            empty = old and self.db.execute("select 1 from sessions limit 1").fetchone() is None
             # one transaction, so a failure keeps the old heartbeat for the retry to find
             with self.transaction():
                 # a build from earlier in 1.2.0's work saved clock offsets here and moved a boot's rows by them at its next start, which would move rows saved since then a second time
@@ -356,6 +363,10 @@ class Store:
                 # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file
                 self.db.execute("create table if not exists tracks (mouseId integer primary key, session integer not null, readingCount integer not null, at integer not null, origin integer not null, percent integer, level text, charging integer, power integer, millivolts integer, lastPower integer, lastPercent integer, lowest integer, powers text not null, newestAt integer not null, newestOrigin integer not null)")
                 self.recover(int(self.clock()))
+                # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file
+                self.db.execute("create table if not exists rules (id integer primary key, version integer not null)")
+                if (empty):
+                    self.db.execute("insert or replace into rules (id, version) values (0, ?)", (RULES_VERSION,))
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 raise
@@ -364,7 +375,59 @@ class Store:
             return False
         self.caughtUp = True
         self.beatAt = self.monotonic()
+        if (old and not empty):
+            self.rebuild()
         return True
+
+    def rulesVersion(self):
+        if (self.db.execute("select 1 from sqlite_master where type = 'table' and name = 'rules'").fetchone() is None):
+            return 0
+        found = self.db.execute("select version from rules where id = 0").fetchone()
+        return 0 if found is None else found[0]
+
+    def backUp(self):
+        try:
+            self.writeBackup(self.db.serialize())
+        except (OSError, MemoryError) as error:
+            self.say("Couldn't keep a copy of the history before working out its charges again (" + str(error) + "), so that waits until the next start")
+            return False
+        return True
+
+    def writeBackup(self, data):
+        # written beside the history and moved into place, so a crash never leaves half a copy under the name
+        partial = self.path(".before-rebuild.partial")
+        try:
+            with open(partial, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(partial, os.path.join(self.folder, REBUILD_BACKUP))
+        except OSError:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+            raise
+
+    def rebuild(self):
+        # a transaction of its own after the catch up, so a rebuild that fails only waits for the next start, while the history opens and keeps saving
+        if (not self.backUp()):
+            return
+        try:
+            with self.transaction():
+                for mouseId, wakeSupport, reportsItselfSince in self.db.execute("select id, wakeSupport, reportsItselfSince from mice").fetchall():
+                    rebuildMouse(self.db, mouseId, wakeSupport, reportsItselfSince)
+                self.db.execute("insert or replace into rules (id, version) values (0, ?)", (RULES_VERSION,))
+        except sqlite3.Error as error:
+            if (isCorruption(error)):
+                raise
+            self.say("Couldn't save the history's charges worked out again (" + describe(error) + "), so it's left as it was until the next start")
+            return
+        except Exception as error:
+            self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the next start")
+            return
+        self.rebuilds += 1
+        self.say("The history's charges and drops were worked out again under this version's rules, and the history before that was kept as " + REBUILD_BACKUP)
 
     def recover(self, now):
         # older releases ignore a table they don't know, so this one comes without a new version, which would lock them out of the file
@@ -500,6 +563,40 @@ class DbWriter:
         self.db.execute("update mice set reportsItselfSince = reportsItselfSince + ? where id = ? and reportsItselfSince >= ?", (moved, self.mouseId, since))
         self.db.execute("update tracks set at = at + ? where mouseId = ? and at >= ?", (moved, self.mouseId, since))
         self.db.execute("update tracks set newestAt = newestAt + ? where mouseId = ? and newestAt >= ?", (moved, self.mouseId, since))
+
+
+class RebuildWriter(DbWriter):
+    # the readings are already saved, and the reports on its own flag stays as the live rules set it, since a rebuild can't know whether the receiver saw wakes at the time
+    def insertReading(self, row):
+        pass
+
+    def updateReportsItself(self, since):
+        pass
+
+
+def rebuildMouse(db, mouseId, wakeSupport, reportsItselfSince):
+    for table in ("steps", "sessions", "tracks"):
+        db.execute("delete from " + table + " where mouseId = ?", (mouseId,))
+    writer = RebuildWriter(db, mouseId)
+    track = Track(bool(wakeSupport), reportsItselfSince)
+    newest = None
+    percents = deque(maxlen=COARSE_READINGS)
+    # a cursor of its own, so a long history streams through instead of sitting in memory
+    for found in db.execute("select at, origin, percent, level, charging, power, millivolts from readings where mouseId = ? order by at, seq", (mouseId,)):
+        row = Row(*found)
+        if (row.origin == ORIGIN_GAP):
+            # a gap is where a live run loaded the mouse, which forgets a rise still waiting to turn out a rebound and tells a coarse mouse from its newest readings
+            track.rebound = None
+            track.coarse = all(percent % COARSE_STEP == 0 for percent in percents)
+        if (row.origin in MARKER_ORIGINS):
+            track.applyMarker(row, writer)
+        else:
+            track.applyReading(row, writer)
+            if (row.percent is not None):
+                percents.append(row.percent)
+        newest = row
+    if (newest is not None):
+        writer.saveTrack(track, newest)
 
 
 class NullWriter:
@@ -933,6 +1030,7 @@ class Recorder(QObject):
         self.store = Store(folder, clock, monotonic) if folder is not None else None
         # the store's open this recorder's loaded mice came from
         self.opened = 0
+        self.rebuilds = 0
         self.entries = {}
         # one count for the whole recorder, so a mouse forgotten and seen again never gets a revision an old reply already has
         self.revisions = 0
@@ -960,6 +1058,13 @@ class Recorder(QObject):
         if (not self.store.ensureReady()):
             self.schedule()
             return False
+        if (self.rebuilds != self.store.rebuilds):
+            self.rebuilds = self.store.rebuilds
+            # a summary served before the rebuild holds the old sessions, so each mouse gets a revision the cached one doesn't have
+            for entry in self.entries.values():
+                self.revisions += 1
+                entry.revision = self.revisions
+                self.changed.emit(entry.key)
         return True
 
     def markCorrupt(self, error):

@@ -202,7 +202,7 @@ class StoreTests(RecorderCase):
         with self.db() as db:
             self.assertEqual(db.execute("pragma user_version").fetchone()[0], 1)
             tables = {name for (name,) in db.execute("select name from sqlite_master where type = 'table'")}
-        self.assertEqual(tables, {"mice", "readings", "steps", "sessions", "heartbeat", "tracks"})
+        self.assertEqual(tables, {"mice", "readings", "steps", "sessions", "heartbeat", "tracks", "rules"})
 
     @unittest.skipUnless(sys.version_info >= (3, 13), "sqlite3 warns about unclosed connections only from Python 3.13")
     def testTheHelpersCloseTheirConnections(self):
@@ -2336,6 +2336,208 @@ class RecoveryTests(RecorderCase):
         self.clock.now = START + 9000
         self.assertTrue(self.recorder.available())
         self.assertEqual([row[:2] for row in self.rows()], [(0, history.ORIGIN_UPOWER), (1000, history.ORIGIN_GAP)])
+
+
+class RebuildTests(RecorderCase):
+    def setUp(self):
+        super().setUp()
+        self.recorder.setWakeSupport(KEY, True)
+
+    def reopen(self):
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.assertTrue(self.recorder.ready())
+
+    def record(self):
+        # a discharge with steps, a rest that rebounds, a charge the mouse reported, and a discharge left open
+        self.event(0, 60)
+        self.event(1200, 59)
+        self.event(2400, 58)
+        self.marker(3000, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 63)
+        self.event(9300, 60)
+        self.event(9600, 57)
+        self.event(12000, 57, charging=1)
+        self.event(13000, 70, charging=1)
+        self.event(14000, 100, charging=3)
+        self.event(15000, 99)
+        self.event(16200, 98)
+
+    def tracks(self):
+        # the session a row points at goes by its start, since a rebuild gives the sessions new ids
+        with self.db() as db:
+            return db.execute("select sessions.kind, sessions.startAt - ?, tracks.readingCount, at - ?, origin, percent, lastPower, lastPercent, lowest, powers from tracks join sessions on sessions.id = tracks.session", (START, START)).fetchall()
+
+    def stepsBySession(self):
+        with self.db() as db:
+            return db.execute("select steps.kind, at - ?, round(minutesPerPercent, 3), fromPercent, toPercent, steps.power, unbroken, sessions.startAt - ? from steps join sessions on sessions.id = steps.session order by at, seq", (START, START)).fetchall()
+
+    def rebuiltMatches(self):
+        sessions, steps, tracks = self.sessions(), self.stepsBySession(), self.tracks()
+        with self.db() as db:
+            db.execute("delete from rules")
+        self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        self.assertEqual(self.sessions(), sessions)
+        self.assertEqual(self.stepsBySession(), steps)
+        self.assertEqual(self.tracks(), tracks)
+        return sessions
+
+    def oldRules(self, version=0):
+        # an older release saved a charge the current rules don't, and knew no rules version
+        with self.db() as db:
+            db.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred) values (1, 1, ?, ?, 58, 63, null, 0, 0, 0, 1)", (START + 3000, START + 9001))
+            db.execute("delete from rules")
+            if (version):
+                db.execute("insert into rules (id, version) values (0, ?)", (version,))
+
+    def rulesVersion(self):
+        with self.db() as db:
+            found = db.execute("select version from rules where id = 0").fetchone()
+        return None if found is None else found[0]
+
+    def testANewHistoryStartsOnTheCurrentRules(self):
+        self.event(0, 60)
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, history.REBUILD_BACKUP)))
+
+    def testRebuildingGivesBackWhatTheCurrentRulesSaved(self):
+        self.record()
+        self.assertTrue(self.stepsBySession())
+        self.rebuiltMatches()
+
+    def testACoarseMouseLoadedAgainIsRebuiltAsTheLiveRulesSawIt(self):
+        # the load after the restart finds only steps of 5 among its newest readings, so a rise of 5 across the rest is no charge, although an older reading was off a step
+        with mock.patch.object(history, "COARSE_READINGS", 3):
+            self.event(0, 57)
+            self.event(1200, 55)
+            self.event(2400, 50)
+            self.event(3600, 45)
+            self.reopen()
+            self.marker(4000, history.ORIGIN_ASLEEP)
+            self.marker(9000, history.ORIGIN_WAKE)
+            self.event(9001, 50)
+            self.event(16200, 45)
+            sessions = self.rebuiltMatches()
+        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
+
+    def testARiseBeforeARestartStaysACharge(self):
+        # a live load forgets a rise still waiting to turn out a rebound, so the fall after the restart keeps the charge
+        self.event(0, 41)
+        self.marker(600, history.ORIGIN_ASLEEP)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 47)
+        self.reopen()
+        self.event(9100, 45)
+        self.event(9400, 41)
+        sessions = self.rebuiltMatches()
+        self.assertEqual([s[0] for s in sessions], [history.DISCHARGE, history.CHARGE, history.DISCHARGE])
+
+    def testAnOldHistoryLosesTheChargeTheCurrentRulesDontSave(self):
+        self.record()
+        sessions = self.sessions()
+        self.oldRules()
+        self.assertNotEqual(self.sessions(), sessions)
+        self.reopen()
+        self.assertEqual(self.sessions(), sessions)
+        self.assertIn("worked out again", self.errors.getvalue())
+
+    def testTheHistoryBeforeARebuildIsKept(self):
+        self.record()
+        self.oldRules()
+        before = self.sessions()
+        self.reopen()
+        backup = sqlite3.connect(os.path.join(self.folder, history.REBUILD_BACKUP))
+        try:
+            kept = backup.execute("select kind, startAt - ?, endAt - ?, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions order by id", (START, START)).fetchall()
+        finally:
+            backup.close()
+        self.assertEqual(kept, before)
+
+    def testAHistoryOnTheCurrentRulesIsLeftAlone(self):
+        self.record()
+        self.oldRules(history.RULES_VERSION)
+        before = self.sessions()
+        self.reopen()
+        self.assertEqual(self.sessions(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.folder, history.REBUILD_BACKUP)))
+
+    def testAReadingAfterTheRebuildContinuesTheOpenDischarge(self):
+        self.record()
+        self.oldRules()
+        self.reopen()
+        count = len(self.sessions())
+        self.event(17400, 97)
+        sessions = self.sessions()
+        self.assertEqual(len(sessions), count)
+        self.assertEqual((sessions[-1][0], sessions[-1][2], sessions[-1][3]), (history.DISCHARGE, None, 100))
+        # the saved state was found, so the count carried on instead of being counted again from the readings
+        self.assertEqual(self.tracks()[0][:3], (history.DISCHARGE, 14000, sessions[-1][6]))
+
+    def testARebuildThatBreaksLeavesTheHistoryAsItWas(self):
+        self.record()
+        self.oldRules()
+        before = self.sessions()
+        real = history.rebuildMouse
+
+        def breaksAfterDeleting(*args):
+            real(*args)
+            raise ValueError("broken rule")
+        with mock.patch.object(history, "rebuildMouse", breaksAfterDeleting):
+            self.reopen()
+        self.assertEqual(self.sessions(), before)
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("broken rule", self.errors.getvalue())
+        self.event(17400, 97)
+        self.assertEqual(self.rows()[-1][2], 97)
+
+    def testADatabaseErrorDuringTheRebuildPutsItOff(self):
+        self.record()
+        self.oldRules()
+        before = self.sessions()
+        real = history.rebuildMouse
+
+        def fillsTheDisk(*args):
+            real(*args)
+            raise sqlite3.OperationalError("database or disk is full")
+        with mock.patch.object(history, "rebuildMouse", fillsTheDisk):
+            self.reopen()
+        self.assertEqual(self.sessions(), before)
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("disk is full", self.errors.getvalue())
+        self.event(17400, 97)
+        self.assertEqual(self.rows()[-1][2], 97)
+
+    def testASummaryFromBeforeTheRebuildIsntReusedAfterIt(self):
+        self.record()
+        self.oldRules()
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.recorder.entryFor(KEY)
+        before = self.recorder.revision(KEY)
+        self.assertTrue(self.recorder.ready())
+        self.assertNotEqual(self.recorder.revision(KEY), before)
+
+    def testABackupThatFailsPutsTheRebuildOff(self):
+        self.record()
+        self.oldRules()
+        before = self.sessions()
+        with mock.patch.object(history.Store, "writeBackup", side_effect=OSError("disk full")):
+            self.reopen()
+        self.assertEqual(self.sessions(), before)
+        self.assertIsNone(self.rulesVersion())
+        self.assertIn("disk full", self.errors.getvalue())
+        self.reopen()
+        self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+
+    def testABackupThatFailsToMoveIntoPlaceLeavesNoPartialCopy(self):
+        self.record()
+        self.oldRules()
+        with mock.patch.object(os, "replace", side_effect=OSError("read only")):
+            self.reopen()
+        self.assertEqual(sorted(name for name in os.listdir(self.folder) if "before-rebuild" in name), [])
+        self.assertIsNone(self.rulesVersion())
 
 
 class SmoothTests(unittest.TestCase):
