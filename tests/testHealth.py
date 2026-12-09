@@ -381,6 +381,14 @@ class FigureTests(unittest.TestCase):
                 large = summary(monthly=monthly, drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": None, "count": 0})
                 self.assertEqual(health.assess(large, current, NOW).timeLeft is not None, shown)
 
+    def testAReadyWearCheckStillHidesTimeLeftWithoutWakeSupport(self):
+        value = summary(wakeSupport=False, open={"kind": 0, "startAt": NOW, "startPercent": 100, "median": 12.0, "count": 5})
+        self.assertIsNone(health.assess(value, reading(40), NOW).timeLeft)
+        value["drain"]["buckets"] = readyBuckets((80, 70, 60), 30, (30, 30, 30))
+        result = health.assess(value, reading(40), NOW)
+        self.assertIsNone(result.timeLeft)
+        self.assertEqual([line.text for line in result.lines], [health.GOOD_TEXT, health.NO_WAKES_TEXT])
+
     def testALargeStepsMouseGetsTimeToFullFromItsPastCharges(self):
         value = summary(drain={"buckets": readyBuckets((), 0, ()), "largeSteps": True}, open={"kind": 1, "startAt": NOW, "startPercent": 20, "median": 0.2, "count": 4, "power": 1}, chargeProfile=[[1, [[70, 1.0], [80, 3.0]]]])
         # 75 to 79 at a minute a point, then 80 to 99 at 3, the 90s taking the nearest range's figure

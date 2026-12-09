@@ -153,7 +153,7 @@ def chargeLine(stages):
     return Line(CHARGE_LINE_KIND, opening("Charging takes about " + str(n) + "% longer than it used to, so the battery may be wearing.", early))
 
 
-def drainMessage(summary, reading, hasUse):
+def capabilityMessage(summary, reading):
     if (reading is not None and reading.percent is None and reading.level is not None):
         return Line(LEARNING, ROUGH_TEXT)
     if (reading is not None and reading.percent is None and reading.millivolts is not None):
@@ -167,6 +167,13 @@ def drainMessage(summary, reading, hasUse):
         return Line(LEARNING, NO_WAKES_TEXT)
     if (not wakesVisible):
         return Line(LEARNING, WAKES_UNSEEN_TEXT)
+    return None
+
+
+def drainMessage(summary, reading, hasUse):
+    line = capabilityMessage(summary, reading)
+    if (line is not None):
+        return line
     line = learningLine(summary, hasUse)
     if (summary["drain"].get("largeSteps")):
         return Line(LEARNING, LARGE_STEPS_LEAD + line.text.removeprefix("Still learning. "))
@@ -243,8 +250,9 @@ def healthLines(summary, reading, now):
     elif (not lines and stages):
         lines.append(Line(GOOD, EARLY_GOOD_TEXT))
     use = useLine(summary, reading, now)
-    message = None
-    if (drainStage is None or drainStage[1]):
+    # the current figures depend on what the mouse reports now, so a ready wear check doesn't skip that check
+    message = capabilityMessage(summary, reading)
+    if (message is None and (drainStage is None or drainStage[1])):
         message = drainMessage(summary, reading, use is not None)
     # the learning lines carry the estimate wording themselves, so a ready check has to say it on its own verdict
     if (message is None and summary["drain"].get("largeSteps")):
