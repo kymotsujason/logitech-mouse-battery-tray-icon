@@ -2457,7 +2457,7 @@ class RebuildTests(RecorderCase):
     def testANewHistoryStartsOnTheCurrentRules(self):
         self.event(0, 60)
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
-        self.assertFalse(os.path.exists(os.path.join(self.folder, history.REBUILD_BACKUP)))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, history.rebuildBackup())))
 
     def testRebuildingGivesBackWhatTheCurrentRulesSaved(self):
         self.record()
@@ -2742,7 +2742,22 @@ class RebuildTests(RecorderCase):
         self.oldRules()
         before = self.sessions()
         self.reopen()
-        backup = sqlite3.connect(os.path.join(self.folder, history.REBUILD_BACKUP))
+        backup = sqlite3.connect(os.path.join(self.folder, history.rebuildBackup()))
+        try:
+            kept = backup.execute("select kind, startAt - ?, endAt - ?, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions order by id", (START, START)).fetchall()
+        finally:
+            backup.close()
+        self.assertEqual(kept, before)
+
+    def testALaterRulesChangeKeepsTheHistoryFromBeforeTheFirst(self):
+        self.oldRules()
+        before = self.sessions()
+        self.reopen()
+        self.assertNotEqual(self.sessions(), before)
+        with mock.patch.object(history, "RULES_VERSION", history.RULES_VERSION + 1):
+            self.reopen()
+            self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
+        backup = sqlite3.connect(os.path.join(self.folder, history.FILE_NAME + ".before-rebuild-" + str(history.RULES_VERSION)))
         try:
             kept = backup.execute("select kind, startAt - ?, endAt - ?, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions order by id", (START, START)).fetchall()
         finally:
@@ -2754,7 +2769,7 @@ class RebuildTests(RecorderCase):
         before = self.sessions()
         self.reopen()
         self.assertEqual(self.sessions(), before)
-        self.assertFalse(os.path.exists(os.path.join(self.folder, history.REBUILD_BACKUP)))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, history.rebuildBackup())))
 
     def testAReadingAfterTheRebuildContinuesTheOpenDischarge(self):
         self.oldRules()
@@ -2869,7 +2884,7 @@ class RebuildTests(RecorderCase):
         with mock.patch.object(sqlite3, "connect", WithoutSerialize):
             self.reopen()
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
-        backup = connect(os.path.join(self.folder, history.REBUILD_BACKUP))
+        backup = connect(os.path.join(self.folder, history.rebuildBackup()))
         try:
             kept = backup.execute("select kind, startAt - ?, endAt - ?, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred from sessions order by id", (START, START)).fetchall()
         finally:
@@ -2898,7 +2913,7 @@ class RebuildTests(RecorderCase):
             replace(source, target)
         with mock.patch.object(os, "fsync", syncing), mock.patch.object(os, "replace", moving):
             self.reopen()
-        moved = events.index(("replace", history.REBUILD_BACKUP))
+        moved = events.index(("replace", history.rebuildBackup()))
         self.assertIn(("fsync", True), events[moved:])
         self.assertEqual(self.rulesVersion(), history.RULES_VERSION)
 

@@ -21,7 +21,6 @@ INTEGRITY_FLAG = "history.check-integrity"
 SCHEMA_VERSION = 1
 # raise this when a release changes how sessions or steps are worked out from the readings, so a history saved under the old rules is brought up to the new ones at its next open, which rebuildMouse does by editing the saved sessions, so it has to learn each new change
 RULES_VERSION = 1
-REBUILD_BACKUP = FILE_NAME + ".before-rebuild"
 OPEN_RETRY_SECONDS = 600
 # a history that turns corrupt this often in one run is left closed until the next start, so a failing disk can't fill the folder with broken copies
 CORRUPT_REOPENS = 3
@@ -129,6 +128,11 @@ SCHEMA = (
 class CorruptHistory(sqlite3.DatabaseError):
     # quick_check reports corruption as rows instead of raising, so it's turned into this
     pass
+
+
+def rebuildBackup():
+    # each rules version keeps its own copy, so a later rebuild can't write over the only history from before an earlier one
+    return FILE_NAME + ".before-rebuild-" + str(RULES_VERSION)
 
 
 def isCorruption(error):
@@ -400,7 +404,7 @@ class Store:
 
     def writeBackup(self, data):
         # written beside the history and moved into place, so a crash never leaves half a copy under the name
-        partial = self.path(".before-rebuild.partial")
+        partial = os.path.join(self.folder, rebuildBackup() + ".partial")
         try:
             if (data is None):
                 self.copyInto(partial)
@@ -412,7 +416,7 @@ class Store:
                 os.fsync(copy)
             finally:
                 os.close(copy)
-            os.replace(partial, os.path.join(self.folder, REBUILD_BACKUP))
+            os.replace(partial, os.path.join(self.folder, rebuildBackup()))
             # the new name is only on the disk once the folder is, and a power loss mustn't keep the rebuild's commit without it
             folder = os.open(self.folder, os.O_RDONLY)
             try:
@@ -461,7 +465,7 @@ class Store:
             self.say("Couldn't work out the history's charges again (" + repr(error) + "), so it's left as it was until the history opens again")
             return
         self.rebuilds += 1
-        self.say("The history's charges were worked out again under this version's rules, which took out " + str(removed) + (" charge" if removed == 1 else " charges") + " saved across a rest, and the history before that was kept as " + REBUILD_BACKUP)
+        self.say("The history's charges were worked out again under this version's rules, which took out " + str(removed) + (" charge" if removed == 1 else " charges") + " saved across a rest, and the history before that was kept as " + rebuildBackup())
         if (unchecked):
             self.say("Some charges saved across a rest were left as they were, since their rows don't line up with the sessions around them, such as after the clock was set back, on " + ("mouse " if len(unchecked) == 1 else "mice ") + ", ".join(unchecked))
 
