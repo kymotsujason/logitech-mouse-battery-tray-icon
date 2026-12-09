@@ -2969,6 +2969,20 @@ class SummaryTests(RecorderCase):
         self.assertEqual(month, [[70, 93]])
         self.assertEqual(self.recorder.levels(KEY, "week")["slots"], self.recorder.summary(KEY)["recent"])
 
+    def testAReadingWithNoPercentLeavesTheSmoothMonthWorking(self):
+        self.clock.now = START + 8 * 3600
+        session = self.addSession(history.DISCHARGE, 0, None, 90, None)
+        for hour, percent in enumerate((90, 85, 80, 75, 70)):
+            self.addReadingRow(hour * 3600, percent=percent)
+            self.addReadingRow(hour * 3600 + 1800, history.ORIGIN_READ, percent=percent)
+            if (hour > 0):
+                self.addStep(session, history.DISCHARGE, hour * 3600, 12.0, percent + 5, percent, unbroken=0)
+        # a mouse on the older battery feature reports a level of 0 while charging as unknown
+        self.addReadingRow(5 * 3600, percent=None, charging=hidpp.CHARGING_CHARGING)
+        month = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[1:3] for slot in month if slot[1] is not None], [[70, 93]])
+        self.assertEqual(len(self.recorder.levels(KEY, "day")["slots"]), 48)
+
     def testThreeDropsInFivesArentEnoughToSmooth(self):
         self.clock.now = START + 8 * 3600
         session = self.addSession(history.DISCHARGE, 0, None, 90, None)

@@ -2147,8 +2147,10 @@ def smoothSpanSlots(db, mouseId, edges):
             if (rows[index][1] == ORIGIN_GAP):
                 carried = None
             elif (rows[index][1] in READING_ORIGINS):
+                # a reading with no percent leaves the level unknown after it, and like the other long ranges it adds nothing to the slot's lowest and highest
                 carried = rows[index][2]
-                values.append(carried)
+                if (carried is not None):
+                    values.append(carried)
             index += 1
         charges = db.execute("select count(*) from sessions where mouseId = ? and kind = ? and startAt >= ? and startAt < ?", (mouseId, CHARGE, slotStart, limit)).fetchone()[0]
         slots.append([end, min(values), max(values), charges] if values else [end, None, None, charges])
