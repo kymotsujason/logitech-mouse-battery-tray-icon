@@ -822,6 +822,39 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(self.export(), (None, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE]))
         self.assertEqual(os.listdir(self.downloads), [])
 
+    def replaceAfterOpening(self):
+        # someone moves the waiting copy away and saves a file of their own under its name before the answer comes
+        build = serviceClient.exportMessage
+
+        def replace(handle):
+            message = build(handle)
+            name = os.listdir(self.downloads)[0]
+            os.rename(os.path.join(self.downloads, name), os.path.join(self.folder, "moved.sqlite3"))
+            with open(os.path.join(self.downloads, name), "w") as file:
+                file.write("someone else's")
+            return message
+
+        return mock.patch.object(serviceClient, "exportMessage", side_effect=replace)
+
+    def assertOnlyTheReplacementIsLeft(self):
+        names = os.listdir(self.downloads)
+        self.assertEqual(len(names), 1)
+        with open(os.path.join(self.downloads, names[0])) as file:
+            self.assertEqual(file.read(), "someone else's")
+
+    def testARefusedExportLeavesAFileThatReplacedItsCopy(self):
+        self.receiverList.recorder = history.Recorder(None)
+        with self.replaceAfterOpening(), mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(self.export(), (None, serviceClient.EXPORT_ERRORS[serviceState.HISTORY_UNAVAILABLE]))
+        self.assertOnlyTheReplacementIsLeft()
+
+    def testTheTerminalExportLeavesAFileThatReplacedItsCopy(self):
+        import exportHistory
+        refused = QDBusMessage.createError(serviceState.HISTORY_UNAVAILABLE, "The history isn't available right now.")
+        with self.replaceAfterOpening(), mock.patch.object(exportHistory.dbusCalls, "call", return_value=refused), mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(exportHistory.exportHistory(self.clientBus, self.downloads, 1790000000), 1)
+        self.assertOnlyTheReplacementIsLeft()
+
     def testAFolderItCantWriteInSaysSo(self):
         self.watcher.exportHistory(lambda path, error: self.answers.append((path, error)), os.path.join(self.folder, "missing"), 1790000000)
         self.assertEqual(self.answers, [])

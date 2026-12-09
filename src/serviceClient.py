@@ -82,9 +82,15 @@ def openExport(folder, now):
     for attempt in range(EXPORT_ATTEMPTS):
         path = os.path.join(folder, base + ("" if attempt == 0 else "-" + str(attempt + 1)) + ".sqlite3")
         try:
-            return (path, os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
+        try:
+            found = os.fstat(handle)
+        except OSError:
+            os.close(handle)
+            raise
+        return (path, handle, (found.st_dev, found.st_ino))
     raise FileExistsError("every name for the copy is taken")
 
 
@@ -100,9 +106,12 @@ def exportErrorText(error):
     return EXPORT_ERRORS.get(error, "Couldn't reach the battery service (" + error + ").")
 
 
-def removeQuietly(path):
+def removeQuietly(path, identity):
+    # the file can be moved and another put under its name before the answer comes, and that one isn't the copy's to remove
     try:
-        os.unlink(path)
+        found = os.stat(path, follow_symlinks=False)
+        if ((found.st_dev, found.st_ino) == identity):
+            os.unlink(path)
     except OSError:
         pass
 
@@ -251,7 +260,7 @@ class ServiceWatcher(QObject):
     def exportHistory(self, onAnswer, folder=None, now=None):
         # onAnswer gets the saved file's path and None, or None and the text to show, from the event loop
         try:
-            path, handle = openExport(downloadsFolder() if folder is None else folder, time.time() if now is None else now)
+            path, handle, identity = openExport(downloadsFolder() if folder is None else folder, time.time() if now is None else now)
         except OSError as error:
             text = "Couldn't make the file to save the history in. " + (error.strerror or str(error)) + "."
             QTimer.singleShot(0, lambda: onAnswer(None, text))
@@ -265,7 +274,7 @@ class ServiceWatcher(QObject):
             error = dbusCalls.failure(reply)
             if (error is not None):
                 printLine("Couldn't save the history: " + error)
-                removeQuietly(path)
+                removeQuietly(path, identity)
                 onAnswer(None, exportErrorText(error))
                 return
             onAnswer(path, None)

@@ -14,7 +14,7 @@ import serviceClient
 def exportHistory(bus, folder, now):
     # gives back the exit code, printing the saved path or what went wrong
     try:
-        path, handle = serviceClient.openExport(folder, now)
+        path, handle, identity = serviceClient.openExport(folder, now)
     except OSError as error:
         print("Couldn't make the file to save the history in. " + (error.strerror or str(error)) + ".", file=sys.stderr)
         return 1
@@ -25,7 +25,7 @@ def exportHistory(bus, folder, now):
     reply = dbusCalls.call(bus, message, serviceClient.EXPORT_TIMEOUT_MS)
     error = dbusCalls.failure(reply)
     if (error is not None):
-        serviceClient.removeQuietly(path)
+        serviceClient.removeQuietly(path, identity)
         print(serviceClient.exportErrorText(error), file=sys.stderr)
         return 1
     print("Saved the history to " + path)
