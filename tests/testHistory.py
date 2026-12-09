@@ -3075,48 +3075,136 @@ class RebuildTests(RecorderCase):
         self.assertIsNone(self.rulesVersion())
 
 
+class CoarseEstimateTests(RecorderCase):
+    def setUp(self):
+        super().setUp()
+        self.recorder.setWakeSupport(KEY, True)
+
+    def estimates(self):
+        return history.largeStepFigures(self.recorder.store.db, 1)[0]
+
+    def testTimeOnTheDockAtFullIsntBatteryUse(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        self.event(5, 95, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.event(100, 100, charging=hidpp.CHARGING_FULL, power=2)
+        # eight hours full on the dock, then six steps of 5 over three hours on battery
+        self.event(28900, 100)
+        for i in range(1, 7):
+            self.event(28900 + 1800 * i, 100 - 5 * i)
+        self.assertEqual(self.estimates(), {"2027-01": 6.0})
+
+    def testAReboundAcrossTwoGapsKeepsItsWatchedPoints(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        for i in range(5):
+            self.event(i * 2000, 100 - 5 * i)
+        # the mouse came back a step higher after one gap and fell back after the next, which used no battery below 80
+        self.marker(8100, history.ORIGIN_GAP)
+        self.event(12000, 85)
+        self.marker(12100, history.ORIGIN_GAP)
+        for at, percent in ((18000, 80), (20000, 75), (22000, 70)):
+            self.event(at, percent)
+        self.assertEqual(len(self.sessions()), 1)
+        # 30 watched points over 12000 watched seconds, while the two stretches whose level changed across a gap count neither
+        self.assertEqual(list(self.estimates().keys()), ["2027-01"])
+        self.assertAlmostEqual(self.estimates()["2027-01"], 12000 / 60 / 30)
+
+    def testAFallAcrossAnUnseenSleepDoesntCountTowardsAnEstimate(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        self.event(0, 100)
+        self.event(3600, 95)
+        # a wake with no sleep before it, after which the level is 30 points lower
+        self.marker(46800, history.ORIGIN_WAKE)
+        self.event(46800, 65)
+        self.event(50400, 60)
+        self.assertEqual(self.estimates(), {})
+
+    def testAGapWhileTheLevelSettlesIsntTakenOutTwice(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        self.event(0, 100)
+        self.marker(10, history.ORIGIN_GAP)
+        self.event(30, 90)
+        for i in range(1, 7):
+            self.event(30 + 3600 * i, 90 - 5 * i)
+        # the start already follows the 90 read in the first minute, so the fall to it isn't taken out again
+        self.assertEqual(self.sessions()[0][3], 90)
+        self.assertEqual(self.estimates(), {"2027-01": 12.0})
+
+    def testARoughReadingAfterTheLastPercentAddsNoTime(self):
+        self.marker(0, history.ORIGIN_WAKE)
+        for i in range(9):
+            self.event(i * 3600, 100 - 5 * i)
+        self.event(36 * 3600, None, level="good")
+        # the charge closes the discharge at the rough reading, a day after its last percent
+        self.event(36 * 3600 + 60, 60, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.assertEqual(self.estimates(), {"2027-01": 12.0})
+
+    def testAnOlderBootsReadingDatedLaterIsntTheOpenDischarges(self):
+        self.event(-20000, 30)
+        # the clock ran ahead during this boot, and the next one sets it back
+        self.event(43200, 25)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.marker(100, history.ORIGIN_WAKE)
+        self.event(150, 95, charging=hidpp.CHARGING_CHARGING, power=2)
+        self.event(200, 100, charging=hidpp.CHARGING_FULL, power=2)
+        self.event(300, 100)
+        for i in range(1, 7):
+            self.event(300 + 3600 * i, 100 - 5 * i)
+        self.assertEqual(self.estimates(), {"2027-01": 12.0})
+        # without the saved state to say where the open discharge ends, its readings can't be told from the older boot's
+        with self.recorder.store.transaction():
+            self.recorder.store.db.execute("delete from tracks")
+        self.assertEqual(self.estimates(), {})
+
+
 class SmoothTests(unittest.TestCase):
     def testAStepFallsEvenlyOverTheTimeTheMouseWasAwake(self):
-        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (5400, history.ORIGIN_READ, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (5400, history.ORIGIN_READ, 85, 0, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0)]
         # the 85 step took an hour, 12 minutes a point, so the 90 before it is drawn from 5 points earlier and the open 80 from its middle
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 85.0, 82.5])
 
     def testASleepHoldsTheLevel(self):
-        rows = [(0, history.ORIGIN_EVENT, 85, 0), (600, history.ORIGIN_ASLEEP, None, None), (10000, history.ORIGIN_WAKE, None, None), (10000, history.ORIGIN_READ, 85, 0), (10600, history.ORIGIN_EVENT, 80, 0), (11000, history.ORIGIN_ASLEEP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20600, history.ORIGIN_EVENT, 75, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 85, 0, 0), (600, history.ORIGIN_ASLEEP, None, None, None), (10000, history.ORIGIN_WAKE, None, None, None), (10000, history.ORIGIN_READ, 85, 0, 0), (10600, history.ORIGIN_EVENT, 80, 0, 0), (11000, history.ORIGIN_ASLEEP, None, None, None), (20000, history.ORIGIN_READ, 80, 0, 0), (20600, history.ORIGIN_EVENT, 75, 0, 0)]
         # the 80 step took 1000 awake seconds, so the 85 before it falls a point every 200, and nothing falls while asleep
         self.assertEqual(history.smoothPercents(rows), [87.5, None, None, 85.5, 82.5, None, 80.5, 77.5])
 
     def testAStepGoesOnAfterAGapAtTheSameLevelAsTwoParts(self):
-        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0), (7560, history.ORIGIN_READ, 80, 0), (7600, history.ORIGIN_GAP, None, None), (20000, history.ORIGIN_READ, 80, 0), (20360, history.ORIGIN_EVENT, 75, 0), (23960, history.ORIGIN_EVENT, 70, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0), (7560, history.ORIGIN_READ, 80, 0, 0), (7600, history.ORIGIN_GAP, None, None, None), (20000, history.ORIGIN_READ, 80, 0, 0), (20360, history.ORIGIN_EVENT, 75, 0, 0), (23960, history.ORIGIN_EVENT, 70, 0, 0)]
         # only 760 seconds of the 80 were watched, so the part before the gap falls from its top and the part after it towards its bottom, each at the measured 720 seconds a point
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 82.0, None, 78.0, 77.5, 72.5])
 
     def testAStepWatchedForAnHourAcrossAGapFallsEvenlyOverItsWatchedTime(self):
-        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0), (9900, history.ORIGIN_READ, 80, 0), (9900, history.ORIGIN_GAP, None, None), (38700, history.ORIGIN_READ, 80, 0), (40500, history.ORIGIN_EVENT, 75, 0), (44100, history.ORIGIN_EVENT, 70, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0), (9900, history.ORIGIN_READ, 80, 0, 0), (9900, history.ORIGIN_GAP, None, None, None), (38700, history.ORIGIN_READ, 80, 0, 0), (40500, history.ORIGIN_EVENT, 75, 0, 0), (44100, history.ORIGIN_EVENT, 70, 0, 0)]
         # the 80 was watched for 2700 seconds before the night away and 1800 after it, so it falls a point every 900 watched seconds and holds through the gap
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 79.5, None, 79.5, 77.5, 72.5])
 
     def testAStepLeftAcrossAMarkerFallsAtTheMeasuredPace(self):
         for marker in (history.ORIGIN_GAP, history.ORIGIN_ASLEEP, history.ORIGIN_WAKE):
             with self.subTest(marker=marker):
-                rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 85, 0), (7200, history.ORIGIN_EVENT, 80, 0), (7560, history.ORIGIN_READ, 80, 0), (7600, marker, None, None), (20000, history.ORIGIN_READ, 75, 0), (23600, history.ORIGIN_EVENT, 70, 0)]
+                rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0), (7560, history.ORIGIN_READ, 80, 0, 0), (7600, marker, None, None, None), (20000, history.ORIGIN_READ, 75, 0, 0), (23600, history.ORIGIN_EVENT, 70, 0, 0)]
                 # nobody saw when the 80 step ended, so it falls at the 85 step's 720 seconds a point instead of over its own watched seconds
                 self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 82.0, None, 77.5, 72.5])
 
     def testTheOpenStepFallsAtTheMeasuredPaceAndStopsAtItsBottom(self):
-        rows = [(0, history.ORIGIN_EVENT, 90, 0), (1200, history.ORIGIN_EVENT, 85, 0), (2400, history.ORIGIN_EVENT, 80, 0), (3000, history.ORIGIN_READ, 80, 0), (9000, history.ORIGIN_READ, 80, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (1200, history.ORIGIN_EVENT, 85, 0, 0), (2400, history.ORIGIN_EVENT, 80, 0, 0), (3000, history.ORIGIN_READ, 80, 0, 0), (9000, history.ORIGIN_READ, 80, 0, 0)]
         self.assertEqual(history.smoothPercents(rows), [92.5, 87.5, 82.5, 80.0, 77.5])
 
     def testChargingAndRisesKeepTheirOwnLevels(self):
-        rows = [(0, history.ORIGIN_EVENT, 20, 1), (600, history.ORIGIN_EVENT, 25, 1), (1200, history.ORIGIN_EVENT, 30, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 20, 1, 0), (600, history.ORIGIN_EVENT, 25, 1, 0), (1200, history.ORIGIN_EVENT, 30, 0, 0)]
         self.assertEqual(history.smoothPercents(rows), [20, 25, 30])
 
     def testAStepWithNoPaceKeepsItsLevel(self):
-        rows = [(0, history.ORIGIN_EVENT, 60, 0), (600, history.ORIGIN_READ, 60, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 60, 0, 0), (600, history.ORIGIN_READ, 60, 0, 0)]
         self.assertEqual(history.smoothPercents(rows), [60, 60])
 
+    def testAChargerWithNoPercentEndsTheStepBeforeIt(self):
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (5400, history.ORIGIN_READ, 85, 0, 0), (5400, history.ORIGIN_GAP, None, None, None), (20000, history.ORIGIN_EVENT, None, hidpp.CHARGING_CHARGING, 1), (24000, history.ORIGIN_READ, 85, 0, 0), (26000, history.ORIGIN_EVENT, 80, 0, 0)]
+        # the time on the charger isn't the 85's, so it isn't one step watched for over an hour
+        awake, runs = history.stepRuns(rows)
+        self.assertEqual([(run["percent"], run["single"]) for run in runs], [(90, False), (85, False), (85, False), (80, False)])
+
     def testTheLineStaysBetweenEmptyAndFull(self):
-        rows = [(0, history.ORIGIN_EVENT, 100, 0), (3600, history.ORIGIN_EVENT, 95, 0), (7200, history.ORIGIN_EVENT, 90, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 100, 0, 0), (3600, history.ORIGIN_EVENT, 95, 0, 0), (7200, history.ORIGIN_EVENT, 90, 0, 0)]
         self.assertEqual(history.smoothPercents(rows)[0], 100)
 
 
@@ -3128,7 +3216,7 @@ class SummaryTests(RecorderCase):
         with self.recorder.store.transaction():
             self.database.execute("insert into mice (id, key, name, source, firstSeen, wakeSupport) values (1, ?, 'PRO X3 SUPERSTRIKE', 'hidpp', ?, 1)", (KEY, START))
 
-    def addSession(self, kind, startAt, endAt=None, startPercent=80, endPercent=20, power=0, readingCount=10, slowCount=0, errorCount=0, inferred=0):
+    def addSession(self, kind, startAt, endAt=None, startPercent=80, endPercent=20, power=0, readingCount=0, slowCount=0, errorCount=0, inferred=0):
         with self.recorder.store.transaction():
             cursor = self.database.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred) values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (kind, START + startAt, None if endAt is None else START + endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred))
         return cursor.lastrowid
@@ -3137,9 +3225,12 @@ class SummaryTests(RecorderCase):
         with self.recorder.store.transaction():
             self.database.execute("insert into steps (mouseId, kind, at, seq, minutesPerPercent, fromPercent, toPercent, power, unbroken, session) values (1, ?, ?, (select coalesce(max(seq) + 1, 0) from steps where mouseId = 1 and kind = ? and at = ?), ?, ?, ?, ?, ?, ?)", (kind, START + at, kind, START + at, minutes, fromPercent, toPercent, power, unbroken, session))
 
-    def addReadingRow(self, at, origin=history.ORIGIN_EVENT, percent=50, charging=0):
+    def addReadingRow(self, at, origin=history.ORIGIN_EVENT, percent=50, charging=0, power=0):
         with self.recorder.store.transaction():
-            self.database.execute("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, (select coalesce(max(seq) + 1, 0) from readings where mouseId = 1 and at = ?), ?, ?, 0, ?)", (START + at, START + at, None if origin in history.MARKER_ORIGINS else percent, None if origin in history.MARKER_ORIGINS else charging, origin))
+            self.database.execute("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, (select coalesce(max(seq) + 1, 0) from readings where mouseId = 1 and at = ?), ?, ?, ?, ?)", (START + at, START + at, None if origin in history.MARKER_ORIGINS else percent, None if origin in history.MARKER_ORIGINS else charging, None if origin in history.MARKER_ORIGINS else power, origin))
+            # the recorder counts each reading into the session open when it came
+            if (origin in history.READING_ORIGINS):
+                self.database.execute("update sessions set readingCount = readingCount + 1 where mouseId = 1 and startAt <= ? and coalesce(endAt, ?) >= ?", (START + at, START + at, START + at))
 
     def discharges(self, count, minutes, fromPercent=75):
         for i in range(count):
@@ -3248,7 +3339,7 @@ class SummaryTests(RecorderCase):
             self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
 
     def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60, woke=True):
-        # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, which is 5 hours for the 30 points watched from 100 to 60, while the 10 from 90 to 80 fell across the gap
+        # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, where the level fell from 90 to 80 across the gap that ends the hour from 2 to 3 h, so neither those 10 points nor that hour count, which leaves 4 hours for the 30 points watched
         session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent)
         if (woke):
             self.addReadingRow(0, history.ORIGIN_WAKE)
@@ -3267,16 +3358,16 @@ class SummaryTests(RecorderCase):
 
     def testALargeStepsMouseGetsItsUseFromAwakeTime(self):
         self.largeSteps(self.awakeDischarge())
-        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
+        self.assertEqual(self.monthDrain(), [("2027-01", 8.0)])
 
     def testTheOpenDischargeCountsUpToItsNewestReading(self):
         self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
-        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
+        self.assertEqual(self.monthDrain(), [("2027-01", 8.0)])
 
     def testASleepAfterTheOpenDischargesNewestReadingAddsNoTime(self):
         self.largeSteps(self.awakeDischarge(endAt=None, endPercent=None))
         self.addReadingRow(36000 + 9 * 3600, history.ORIGIN_ASLEEP)
-        self.assertEqual(self.monthDrain(), [("2027-01", 10.0)])
+        self.assertEqual(self.monthDrain(), [("2027-01", 8.0)])
 
     def testAWakeWithNoSleepBeforeItLeavesOutTheTimeSinceTheLastRow(self):
         # the wake says the mouse slept, so the 12 hours from its last reading until then aren't use
@@ -3345,6 +3436,31 @@ class SummaryTests(RecorderCase):
         self.assertEqual(buckets[70], 1)
         estimates, drops = history.largeStepFigures(self.database, 1)
         self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(80, 12.0), (70, 12.0)])
+
+    def stepsAfterACharge(self, firstAt, power):
+        self.addSession(history.DISCHARGE, 100, firstAt + 400, 90, 65)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        self.addReadingRow(100, percent=90, charging=hidpp.CHARGING_FULL, power=2)
+        for i, percent in enumerate((85, 80, 75, 70, 65)):
+            self.addReadingRow(firstAt + 100 * i, percent=percent, power=power)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        return [percent for sessionId, percent, minutes in drops]
+
+    def testStepsWhileTheLevelSettlesAfterAChargeArentWhole(self):
+        # steps a few minutes long in the half hour after the charger, the way the 1% drops aren't measured then either
+        self.assertEqual(self.stepsAfterACharge(200, 0), [])
+
+    def testStepsOnExternalPowerArentWhole(self):
+        self.assertEqual(self.stepsAfterACharge(3700, 2), [])
+
+    def testAStepFallenBackThroughAfterAReboundIsntWhole(self):
+        self.addSession(history.DISCHARGE, 0, 14800, 85, 65)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        # the level came back three steps and fell through them again in minutes
+        for at, percent in ((0, 85), (3600, 80), (7200, 75), (10800, 70), (14400, 85), (14500, 80), (14600, 75), (14700, 70), (14800, 65)):
+            self.addReadingRow(at, percent=percent)
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertEqual([(percent, minutes) for sessionId, percent, minutes in drops], [(80, 12.0), (75, 12.0)])
 
     def testAStepFallenIntoOrOutOfAcrossAGapIsntWhole(self):
         session = self.addSession(history.DISCHARGE, 0, 27200, 90, 65)
@@ -3516,7 +3632,7 @@ class SummaryTests(RecorderCase):
         self.assertEqual(day[:4], [90, 90, 85, 85])
 
     def testAPaceComesOnlyFromSingleSteps(self):
-        rows = [(0, history.ORIGIN_EVENT, 90, 0), (3600, history.ORIGIN_EVENT, 70, 0), (7200, history.ORIGIN_EVENT, 60, 0)]
+        rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 70, 0, 0), (7200, history.ORIGIN_EVENT, 60, 0, 0)]
         # with no single step there is no pace, so the open 60 holds its level
         self.assertEqual(history.smoothPercents(rows), [90, 72.5, 60])
 

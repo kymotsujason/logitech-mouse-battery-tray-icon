@@ -1,4 +1,3 @@
-import bisect
 import contextlib
 import copy
 import json
@@ -2029,74 +2028,80 @@ def monthlySummary(db, mouseId):
     return result
 
 
-def awakeSeconds(rows, endAt):
-    # a mouse is awake from a reading or a wake until it's seen asleep or nothing watched it, and a wake with no sleep before it means a sleep went unseen after the last row
-    total = 0
+def onBattery(charging, power):
+    return charging not in hidpp.EXTERNAL_POWER and not power
+
+
+def dischargeUse(rows, startPercent):
+    # the seconds a discharge was awake on battery and the points it fell to new lows then, both from the same stretches between two readings, so a stretch on a charger or dock, or one whose level changed across a gap or a sleep nobody saw, adds neither and only moves the lowest level on
+    seconds = 0
+    points = 0
+    # the start already follows a reading that fell in the discharge's first minute
+    lowest = startPercent
+    previous = None
+    awake = 0
     since = None
-    for at, origin, percent in rows:
+    unseen = False
+    plugged = False
+    for at, origin, percent, charging, power in rows:
+        # a mouse is awake from a reading or a wake until it's seen asleep or nothing watched it, and a wake with no sleep before it means a sleep went unseen
         if (since is not None and origin != ORIGIN_WAKE):
-            total += max(0, at - since)
+            awake += max(0, at - since)
+        if (origin == ORIGIN_GAP or (origin == ORIGIN_WAKE and since is not None)):
+            unseen = True
         since = None if origin in (ORIGIN_ASLEEP, ORIGIN_GAP) else at
-    if (since is not None):
-        total += max(0, endAt - since)
-    return total
-
-
-def fallAcrossGaps(rows):
-    # the points fallen from the last reading before each gap to the first after it, where a rise across one is a rebound the readings after it fall back through
-    total = 0
-    last = None
-    gapped = False
-    for at, origin, percent, charging in rows:
-        if (origin == ORIGIN_GAP):
-            gapped = True
-        elif (origin in READING_ORIGINS and percent is not None and charging not in CHARGING_CODES):
-            if (gapped and last is not None):
-                total += max(0, last - percent)
-            last = percent
-            gapped = False
-    return total
+        if (origin not in READING_ORIGINS):
+            continue
+        plugged = plugged or not onBattery(charging, power)
+        if (percent is None):
+            continue
+        # a level that held across a gap or an unseen sleep lost no points there, so the time watched around it still counts
+        if (previous is not None and not plugged and not (unseen and percent != previous)):
+            seconds += awake
+            points += max(0, lowest - percent)
+        lowest = min(lowest, percent)
+        previous = percent
+        awake = 0
+        unseen = False
+        plugged = not onBattery(charging, power)
+    return seconds, points
 
 
 def largeStepFigures(db, mouseId):
-    # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake over the points it used, and its wear check from whole steps, the time awake between falling into a step and out of it
+    # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake on battery over the points it used then, and its wear check from whole steps, the time awake between falling into a step and out of it
     # a UPower mouse shows its wakes only from the first one seen, and a discharge that began before then counted idle time as use
     firstWake = db.execute("select at from readings where mouseId = ? and origin = ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE)).fetchone()
     if (firstWake is None):
         return {}, []
-    rows = db.execute("select at, origin, percent, charging from readings where mouseId = ? order by at, seq", (mouseId,)).fetchall()
-    times = [row[0] for row in rows]
+    saved = savedTrack(db, mouseId)
     months = {}
     drops = []
-    for sessionId, startAt, endAt, startPercent, endPercent in db.execute("select id, startAt, endAt, startPercent, endPercent from sessions where mouseId = ? and kind = ? and startPercent is not null order by id", (mouseId, DISCHARGE)):
+    for sessionId, startAt, endAt, startPercent, readingCount in db.execute("select id, startAt, endAt, startPercent, readingCount from sessions where mouseId = ? and kind = ? and startPercent is not null order by id", (mouseId, DISCHARGE)).fetchall():
         if (startAt < firstWake[0]):
             continue
-        inside = rows[bisect.bisect_left(times, startAt):len(rows) if endAt is None else bisect.bisect_right(times, endAt)]
-        awakeTotals, runs = stepRuns(inside)
+        # the open discharge ends at the reading its saved state names, since a reboot that set the clock back can leave an older reading dated after it
+        if (endAt is None and saved is not None and saved["session"] == sessionId):
+            endAt = saved["at"]
+        if (endAt is None):
+            rows = db.execute("select at, origin, percent, charging, power from readings where mouseId = ? and at >= ? order by at, seq", (mouseId, startAt)).fetchall()
+        else:
+            rows = db.execute("select at, origin, percent, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, startAt, endAt)).fetchall()
+        readings = [row for row in rows if row[1] in READING_ORIGINS]
+        # a clock set back can date another session's readings among this one's, and then its own can't be told apart
+        if (len(readings) != readingCount):
+            continue
+        awakeTotals, runs = stepRuns(rows, startAt)
         for run in runs:
             seconds = awakeTotals[run["end"]] - awakeTotals[run["start"]] if run["single"] else 0
             if (seconds > 0):
                 drops.append((sessionId, run["percent"], seconds / 60 / COARSE_STEP))
-        if (endAt is None):
-            # the open discharge runs to its newest reading
-            newest = [(at, percent) for at, origin, percent, charging in inside if origin in READING_ORIGINS and percent is not None]
-            if (not newest):
-                continue
-            endAt, endPercent = newest[-1]
-        if (endPercent is None):
+        seconds, points = dischargeUse(rows, startPercent)
+        if (points < ESTIMATE_POINTS or seconds <= 0):
             continue
-        # the awake time leaves out what nothing watched, so the points used then are left out of what it's divided into, and a marker after the newest reading adds no time
-        watched = [row for row in inside if row[0] <= endAt]
-        used = startPercent - endPercent - fallAcrossGaps(watched)
-        if (used < ESTIMATE_POINTS):
-            continue
-        awake = awakeSeconds([(at, origin, percent) for at, origin, percent, charging in watched], endAt)
-        if (awake <= 0):
-            continue
-        totals = months.setdefault(monthOf(endAt), [0, 0])
-        totals[0] += awake
-        totals[1] += used
-    return {month: seconds / 60 / used for month, (seconds, used) in months.items()}, drops
+        totals = months.setdefault(monthOf(readings[-1][0]), [0, 0])
+        totals[0] += seconds
+        totals[1] += points
+    return {month: seconds / 60 / points for month, (seconds, points) in months.items()}, drops
 
 
 def addDischargeEstimates(monthly, estimates):
@@ -2233,38 +2238,68 @@ def isCoarse(db, mouseId):
     return len(drops) == COARSE_DROPS and all(fromPercent % COARSE_STEP == 0 and toPercent % COARSE_STEP == 0 for fromPercent, toPercent in drops)
 
 
-def stepRuns(rows):
+def stepRuns(rows, settleFrom=None):
     # each reading's running total of seconds awake, and the runs of readings that held one level
     awake = []
     total = 0
     since = None
-    for at, origin, percent, charging in rows:
-        # the same as awakeSeconds, where a wake with no sleep before it leaves out the time since the last row
+    # each row's count of readings on external power up to it
+    plugged = []
+    count = 0
+    for at, origin, percent, charging, power in rows:
+        # the same as dischargeUse, where a wake with no sleep before it leaves out the time since the last row
         if (since is not None and origin != ORIGIN_WAKE):
             total += max(0, at - since)
         awake.append(total)
         since = None if origin in (ORIGIN_ASLEEP, ORIGIN_GAP) else at
+        if (origin in READING_ORIGINS and not onBattery(charging, power)):
+            count += 1
+        plugged.append(count)
     runs = []
     marked = False
     gapped = False
-    for index, (at, origin, percent, charging) in enumerate(rows):
+    cut = False
+    previous = None
+    lowest = None
+    settled = settleFrom
+    for index, (at, origin, percent, charging, power) in enumerate(rows):
         if (origin in MARKER_ORIGINS):
             marked = True
             gapped = gapped or origin == ORIGIN_GAP
             continue
-        if (origin not in READING_ORIGINS or percent is None):
+        if (origin not in READING_ORIGINS):
             continue
+        battery = onBattery(charging, power)
+        if (not battery):
+            # the level settles again after time on power, the same as at a discharge's start
+            settled = at
+        if (percent is None):
+            if (not battery):
+                # a charger with no percent still ends the level held before it
+                marked = True
+                cut = True
+                lowest = None
+            continue
+        if (marked and previous is not None and percent - rows[previous][2] >= COARSE_CHARGE_RISE):
+            # a rise this large across a rest was a charge, as the recorder saves one
+            settled = at
+            lowest = None
         # a step of 5 nearly always spans a sleep or a night with the computer off, so the same level after either goes on
-        if (runs and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
+        if (runs and not cut and not charging and not runs[-1]["charging"] and runs[-1]["percent"] == percent):
             if (gapped):
                 runs[-1]["gaps"].append(index)
-            marked = False
-            gapped = False
-            continue
-        gapped = False
-        # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
-        runs.append({"start": index, "percent": percent, "charging": bool(charging), "unseen": marked, "gaps": []})
+        else:
+            # a wake, a sleep, or a gap between two levels hides when the level changed, the same as it breaks a live step
+            # the measured drops also need a new low, half an hour settled, and no external power, so a rebound's fall back or a level settling after a charge isn't a whole step
+            runs.append({"start": index, "previous": previous, "percent": percent, "charging": bool(charging), "unseen": marked, "gaps": [], "newLow": lowest is None or percent < lowest, "settled": settled is None or at - settled >= DISCHARGE_MEASURE_SECONDS})
         marked = False
+        gapped = False
+        cut = False
+        previous = index
+        if (not battery):
+            lowest = None
+        elif (lowest is None or percent < lowest):
+            lowest = percent
     for position, run in enumerate(runs):
         before = runs[position - 1] if position > 0 else None
         after = runs[position + 1] if position + 1 < len(runs) else None
@@ -2276,8 +2311,10 @@ def stepRuns(rows):
         run["entered"] = fall(before, run) > 0 and not run["unseen"]
         run["left"] = fall(run, after) > 0 and not after["unseen"]
         run["rose"] = fall(before, run) < 0
+        # from the reading it fell from to the one it fell to, nothing was on external power
+        onBatteryThrough = run["previous"] is not None and run["end"] is not None and plugged[run["end"]] == plugged[run["previous"]] and onBattery(rows[run["previous"]][3], rows[run["previous"]][4])
         # a step fallen into from a rebound started partway down, so only one fallen into from a step that was itself fallen into measures a whole step
-        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"] and run["entered"] and run["left"] and run["watched"]
+        run["single"] = fall(before, run) == COARSE_STEP and fall(run, after) == COARSE_STEP and not before["rose"] and run["entered"] and run["left"] and run["watched"] and run["newLow"] and run["settled"] and onBatteryThrough
     return awake, runs
 
 
@@ -2318,10 +2355,10 @@ def smoothPercents(rows):
 
 
 def smoothRows(db, mouseId, start, end):
-    rows = db.execute("select at, origin, percent, level, millivolts, charging from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, end)).fetchall()
-    smoothed = smoothPercents([(at, origin, percent, charging) for at, origin, percent, level, millivolts, charging in rows])
+    rows = db.execute("select at, origin, percent, level, millivolts, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, end)).fetchall()
+    smoothed = smoothPercents([(at, origin, percent, charging, power) for at, origin, percent, level, millivolts, charging, power in rows])
     # a whole number keeps the chart's readout the same as for any other mouse
-    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts) for (at, origin, percent, level, millivolts, charging), value in zip(rows, smoothed)]
+    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts) for (at, origin, percent, level, millivolts, charging, power), value in zip(rows, smoothed)]
 
 
 def rowValue(percent, level, millivolts):
