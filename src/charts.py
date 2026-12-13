@@ -185,7 +185,7 @@ class LevelChart(Chart):
         # a mouse found with no live reading says nothing about its unit, so floor bars that hold only millivolts are drawn on a voltage axis
         if (not voltage and not rough and rangeName not in SPAN_RANGES and all(len(slot) == 5 and slot[1] is None and slot[2] is None for slot in slots) and any(slot[3] is not None for slot in slots)):
             voltage = True
-        estimated ={index for index in estimated if isinstance(index, int) and 0 <= index < len(slots)}
+        estimated = {index for index in estimated if isinstance(index, int) and 0 <= index < len(slots)}
         # every state change sets the slots again, so the bar under the pointer keeps its readout until the range changes, a message takes the bars' place, or the bar is gone
         if (rangeName != self.rangeName or message is not None or (self.hover is not None and self.hover >= len(slots))):
             self.hover = None
