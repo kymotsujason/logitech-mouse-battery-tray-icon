@@ -2491,7 +2491,7 @@ class ClockFrameTests(RecorderCase):
         self.event(300, 78)
         self.assertEqual([row[:3] for row in self.rows() if row[1] == history.ORIGIN_EVENT], [(300, history.ORIGIN_EVENT, 78), (7200, history.ORIGIN_EVENT, 80), (7300, history.ORIGIN_EVENT, 79)])
 
-    def testALongSlotDoesntCarryAReadingSavedWhileTheClockWasAhead(self):
+    def testAMonthSlotDoesntCarryAReadingSavedWhileTheClockWasAhead(self):
         ahead = 13 * 60 * 60
         self.clock.jump(ahead)
         self.event(ahead + 10, 80)
@@ -3736,6 +3736,20 @@ class RecorderTests(RecorderCase):
         self.recorder.setWakeSupport(KEY, True)
         self.assertEqual(self.recorder.entries[KEY].unsavedRows, [])
         self.assertEqual([session[0] for session in self.sessions()], [history.DISCHARGE])
+
+    def testAWakeLookupAnsweredBetweenQueuedDropsBreaksTheStepItSpans(self):
+        with self.failOpening():
+            self.recorder.setWakeSupport(KEY, None)
+            self.event(0, 80)
+            self.event(1800, 79)
+            self.event(3600, 78)
+            self.recorder.setWakeSupport(KEY, True)
+            self.event(5400, 77)
+            self.event(7200, 76)
+        self.at(7200 + history.WAKE_SET_SECONDS + history.OPEN_RETRY_SECONDS)
+        self.assertEqual(self.recorder.entries[KEY].unsavedRows, [])
+        # the step in progress when the lookup answered may hold a sleep nothing saw
+        self.assertEqual([(s[3], s[4], s[6]) for s in self.steps()], [(80, 79, 0), (79, 78, 0), (78, 77, 0), (77, 76, 1)])
 
     def testAFlagThatFailedToSaveIsSavedOnTheRetryWaitAfterItsMouseLeaves(self):
         self.event(0, 80)

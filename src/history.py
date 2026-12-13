@@ -1383,7 +1383,7 @@ class MouseEntry:
         self.runAfter = None
         # the rows memory took that the database didn't, in the order they came, which go in ahead of anything newer once it takes saves again
         self.unsavedRows = []
-        # the level a reopen carries over, which the database already has, so only the timer saves it and nothing counts it lost
+        # the level a reopen carries over, which the database already has, so only the retry timer or a stop saves it and nothing counts it lost
         self.carried = None
         self.retryAt = None
         # a save of the rows waiting failed, so only the retry wait, a handover, or a stop tries them again
