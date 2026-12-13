@@ -477,7 +477,7 @@ class SearchTests(unittest.TestCase):
     def testABusySlotIsLeftUnknownForTheFollowUpSearch(self):
         self.device = FakeDevice(lambda request: [receiverError(request, code=hidpp.BUSY_ERROR if request[1] == 1 else 0x09)])
         result = hidpp.searchNode(self.device.node(), pingTimeout=0.05)
-        self.assertEqual((result.mice, result.unknown, result.reasons), ((), frozenset({1}), ((1, "the receiver was busy when it was pinged"),)))
+        self.assertEqual((result.mice, result.unknown, result.busy, result.reasons), ((), frozenset({1}), frozenset({1}), ((1, "the receiver was busy when it was pinged"),)))
 
     def testSearchFindsTheMouse(self):
         self.device = FakeDevice(mouseHandler())

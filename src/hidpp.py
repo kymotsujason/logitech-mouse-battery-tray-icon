@@ -119,6 +119,8 @@ class SearchResult:
     unknown: frozenset
     # each unknown slot with the request that failed and how, for the log when a slot stays unknown
     reasons: tuple = ()
+    # the unknown slots whose ping the receiver answered busy, which had the device there
+    busy: frozenset = frozenset()
 
 
 def readUevent(text):
@@ -432,9 +434,10 @@ def searchNode(node, skipped=frozenset(), pingTimeout=None, deadline=None):
         deadline = time.monotonic() + SEARCH_BUDGET
     mice = []
     newSkipped = set()
-    unknown = set()
-    answered = pingSlots(node, [slot for slot in DEVICE_SLOTS if slot not in skipped], pingTimeout, busy=unknown)
-    reasons = {slot: "the receiver was busy when it was pinged" for slot in unknown}
+    busy = set()
+    answered = pingSlots(node, [slot for slot in DEVICE_SLOTS if slot not in skipped], pingTimeout, busy=busy)
+    unknown = set(busy)
+    reasons = {slot: "the receiver was busy when it was pinged" for slot in busy}
     for slot in answered:
         # one slot's budget can't eat the whole search, and a search that runs out leaves the rest unknown so they're looked at again
         outcome, found = identifySlot(node, slot, min(deadline, time.monotonic() + IDENTIFY_BUDGET))
@@ -445,7 +448,7 @@ def searchNode(node, skipped=frozenset(), pingTimeout=None, deadline=None):
         else:
             unknown.add(slot)
             reasons[slot] = found
-    return SearchResult(tuple(mice), frozenset(newSkipped), frozenset(unknown), tuple(sorted(reasons.items())))
+    return SearchResult(tuple(mice), frozenset(newSkipped), frozenset(unknown), tuple(sorted(reasons.items())), frozenset(busy))
 
 
 def statusCharging(status):

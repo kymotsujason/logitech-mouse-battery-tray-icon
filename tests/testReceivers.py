@@ -23,7 +23,7 @@ import hidpp
 import history
 import receivers
 from tests.fakes.descriptors import C54F_DESCRIPTOR
-from tests.fakes.fakeDevice import NAME, FakeDevice, FakeNodes, deviceError, mouseHandler, reply
+from tests.fakes.fakeDevice import NAME, FakeDevice, FakeNodes, deviceError, mouseHandler, receiverError, reply
 
 app = QApplication.instance() or QApplication([])
 # the real listing, kept before any test patches it, for the tests that read a sysfs tree of their own
@@ -2018,6 +2018,22 @@ class ReceiverListTests(unittest.TestCase):
         self.assertEqual(len(searched), 2)
         self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=message[4]) for message in searched])
         self.assertEqual(self.keys(), ["02bc524c"])
+
+    def testASearchWhosePingOfAKnownSlotAnswersBusySkipsCantRead(self):
+        def pingBusy(request):
+            if (request[1] == 1 and request[2] == 0 and (request[3] >> 4) == 1):
+                return [receiverError(request, code=hidpp.BUSY_ERROR)]
+            return []
+
+        receiver, worker, cantRead = self.startWithCantRead()
+        searched = []
+        self.mice.message.connect(lambda message: searched.append(message) if message[0] == "searched" else None)
+        receiver.handler = pingBusy
+        self.mice.requestSearch(RECEIVER)
+        self.assertTrue(waitUntil(lambda: searched and not self.mice.isBusy()))
+        self.mice.nodes[RECEIVER].retryTimer.stop()
+        cantRead.assert_not_called()
+        self.assertEqual(searched[0][2].busy, frozenset({1}))
 
     def testAnUnresolvedSlotCallsCantReadEvenAfterItsJournalLine(self):
         receiver, worker, cantRead = self.startWithCantRead()

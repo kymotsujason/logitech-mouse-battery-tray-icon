@@ -676,9 +676,9 @@ class ReceiverList(QObject):
             for found in result.mice:
                 self.registerFound(state, found, queuedAt=queuedAt, finishedAt=finishedAt)
             foundSlots = {found.slot for found in result.mice}
-            # a known slot that didn't answer its ping, answered it with an error, or couldn't be identified, whether or not the journal already said so
+            # a known slot that didn't answer its ping, answered it with an error, or couldn't be identified, whether or not the journal already said so, while a busy answer had the mouse there
             for mouse in list(self.mice):
-                if (mouse.nodePath == state.path and mouse.slot not in foundSlots and mouse.slot not in result.skipped):
+                if (mouse.nodePath == state.path and mouse.slot not in foundSlots and mouse.slot not in result.skipped and mouse.slot not in result.busy):
                     self.noteCantRead(mouse, queuedAt, finishedAt)
             retry = False
             if (state.retrySlots):
