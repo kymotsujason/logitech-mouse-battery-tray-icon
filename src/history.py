@@ -2275,7 +2275,10 @@ class Recorder(QObject):
         flagChanged = (track.reportsItselfSince is None) != (entry.track.reportsItselfSince is None)
         if (flagChanged and entry.persist):
             entry.pendingFlags["reportsItselfSince"] = track.reportsItselfSince
-        if (entry.persist):
+        if (entry.persist and row.origin in MARKER_ORIGINS and entry.unsaved is not None and entry.unsaved.origin in READING_ORIGINS):
+            # a marker has no level to stand in for the reading the history didn't take, so the reading waits and a gap ahead of the next saved row stands in for the marker
+            entry.needsGap = True
+        elif (entry.persist):
             entry.unsaved = row
         entry.track = track
         self.noteWrite(entry, row)

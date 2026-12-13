@@ -1537,6 +1537,58 @@ class OwnershipTests(RecorderCase):
         self.recorder.forget(KEY)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47), (610, history.ORIGIN_GAP, None), (610, history.ORIGIN_GAP, None), (610, history.ORIGIN_UPOWER, 45)])
 
+    def testAMarkerWhoseRetryFailsKeepsTheUnsavedReading(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.asleep(610)
+            entry = self.recorder.entries[KEY]
+            self.assertEqual((entry.unsaved.origin, entry.unsaved.percent), (history.ORIGIN_EVENT, 47))
+            self.assertTrue(entry.track.asleep)
+            self.assertTrue(entry.needsGap)
+        self.at(1300)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47)])
+
+    def testAMarkerWhileTheHistoryCantOpenKeepsTheUnsavedReading(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+        with self.failOpening():
+            self.asleep(610)
+            entry = self.recorder.entries[KEY]
+            self.assertEqual((entry.unsaved.origin, entry.unsaved.percent), (history.ORIGIN_EVENT, 47))
+            self.assertTrue(entry.track.asleep)
+        self.at(610 + history.OPEN_RETRY_SECONDS)
+        self.assertEqual(self.rows()[-2:], [(600, history.ORIGIN_GAP, None, None, None), (600, history.ORIGIN_EVENT, 47, 0, 0)])
+
+    def testAMarkerWhoseRetryFailsKeepsTheNewOwnersReadingAndSource(self):
+        self.upower(0, 50)
+        with self.locked():
+            self.event(600, 48)
+            self.marker(700, history.ORIGIN_GAP)
+            self.recorder.forget(KEY)
+        self.at(1400)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_UPOWER, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 48)])
+        self.assertEqual(self.source(), "hidpp")
+
+    def testAGapBeforeForgetWhoseRetryFailsLetsTheHandoverSaveTheReading(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+            self.marker(710, history.ORIGIN_GAP)
+        self.recorder.forget(KEY)
+        self.assertEqual([row[2] for row in self.rows()], [50, None, 47, None, 45])
+
+    def testAGapBeforeForgetWhoseReadingIsNeverSavedSaysItWasLost(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+            self.marker(710, history.ORIGIN_GAP)
+            self.recorder.forget(KEY)
+        self.assertIn("Mouse " + KEY + " lost a row the history didn't take when it moved to upower", self.errors.getvalue())
+
     def testAMarkerSavesTheNewOwnersUnsavedReadingAndItsSource(self):
         self.upower(0, 50)
         self.failQuery(sqlite3.OperationalError("full"), "update mice set source")
