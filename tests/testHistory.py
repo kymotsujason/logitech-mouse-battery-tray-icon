@@ -1576,6 +1576,21 @@ class OwnerFlagTests(RecorderCase):
         with self.db() as db:
             self.assertEqual(db.execute("select reportsItselfSince from mice where key = ?", (KEY,)).fetchone()[0], START + 300)
 
+    def testASpentBudgetAtAHandoverLeavesTheSavedSource(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        entry = self.recorder.entries[KEY]
+        self.clock.now = START + 700
+        entry.budget = 0
+        entry.budgetAt = self.clock.monotonic()
+        self.recorder.cantRead(KEY)
+        self.assertEqual(entry.source, history.SOURCE_UPOWER)
+        self.assertEqual(self.flags()[0], "hidpp")
+        self.assertNotIn(history.ORIGIN_UPOWER, [row[1] for row in self.rows()])
+        self.upower(1300, 47)
+        self.assertEqual(self.flags()[0], "upower")
+        self.assertEqual(self.rows()[-2:], [(1300, history.ORIGIN_GAP, None, None, None), (1300, history.ORIGIN_UPOWER, 47, 0, None)])
+
     def testALockedDatabaseDuringAHandoverLeavesTheSavedSource(self):
         self.event(0, 50)
         self.upower(600, 48)
