@@ -5409,7 +5409,7 @@ class SummaryTests(RecorderCase):
         month = self.recorder.levels(KEY, "month")["slots"]
         week = self.recorder.levels(KEY, "week")["slots"]
         self.assertEqual(len(month), 60)
-        self.assertEqual((month[-1][1:4], week[-1][1:4]), ([None, None, None], [None, None, None]))
+        self.assertEqual((month[-1][1:4], week[-1][1:4]), ([70, None, None], [70, None, None]))
         self.assertEqual(len(self.recorder.levels(KEY, "day")["slots"]), 48)
 
     def testTheSmoothMonthKeepsARoughLevelTheWayTheYearDoes(self):
@@ -5595,6 +5595,30 @@ class SummaryTests(RecorderCase):
     def addRoughRow(self, at, level=None, millivolts=None):
         with self.recorder.store.transaction():
             self.database.execute("insert into readings (mouseId, at, seq, level, millivolts, charging, power, origin) values (1, ?, 0, ?, ?, 0, 0, ?)", (START + at, level, millivolts, history.ORIGIN_EVENT))
+
+    def testAReadingWithNoValueLeavesTheSlotsLevel(self):
+        hour = 60 * 60
+        self.addReadingRow(60, percent=50)
+        self.addRoughRow(hour + 60)
+        slots, estimated = history.recentSlots(self.database, 1, int(START + 2 * hour), 2, hour)
+        self.assertEqual([slot[1:4] for slot in slots], [[50, None, None], [50, None, None]])
+
+    def testAReadingWithNoValueBeforeTheWindowLeavesTheLevelCarriedIn(self):
+        hour = 60 * 60
+        self.addReadingRow(60, percent=50)
+        self.addRoughRow(hour + 60)
+        slots, estimated = history.recentSlots(self.database, 1, int(START + 4 * hour), 2, hour)
+        self.assertEqual([slot[1:4] for slot in slots], [[50, None, None], [50, None, None]])
+
+    def testAnEstimateAfterAGapStartsFromTheLastReadingWithAValue(self):
+        hour = 60 * 60
+        self.addReadingRow(60, percent=50)
+        self.addReadingRow(hour + 60, origin=history.ORIGIN_GAP)
+        self.addRoughRow(hour + 120)
+        self.addReadingRow(5 * hour + 60, percent=40)
+        slots, estimated = history.recentSlots(self.database, 1, int(START + 6 * hour), 6, hour)
+        self.assertEqual(estimated, [1, 2, 3, 4])
+        self.assertEqual([slot[1] for slot in slots[1:5]], [48, 46, 44, 42])
 
     def testEachRangeEndsNowWithItsOwnSlotCount(self):
         self.clock.now = START + 400 * 24 * 60 * 60

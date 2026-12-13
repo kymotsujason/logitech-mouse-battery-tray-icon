@@ -2911,8 +2911,8 @@ def countsInCharge(charge, at, origin, charging, firstInSecond):
 def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False, peaks=False, sessionSource=False):
     start = now - count * seconds
     first = start - SMOOTH_LOOKBACK_SECONDS if coarse else start
-    # a gap before the window means nothing is known at its start, the same as a gap inside it
-    before = db.execute("select origin, percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
+    # a gap before the window means nothing is known at its start, the same as a gap inside it, while a reading with no value, such as an incomplete UPower reply, says nothing about the level
+    before = db.execute("select origin, percent, level, millivolts from readings where mouseId = ? and at < ? and (origin = 4 or (origin in (0, 1, 5) and " + VALUE_SQL + " is not null)) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
     if (coarse):
         rows = smoothRows(db, mouseId, first, now)
     else:
@@ -2926,7 +2926,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
     # the last level read, even across a gap, which is where a stretch nothing watched starts from
-    reading = db.execute("select percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 5) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
+    reading = db.execute("select percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 5) and " + VALUE_SQL + " is not null order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
     lastRead = None if reading is None else tuple(reading)
     slots = []
     seen = []
@@ -2947,11 +2947,12 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 # nothing is known after a gap until the next reading
                 level = None
             elif (origin in READING_ORIGINS):
-                level = (percent, levelName, millivolts)
-                lastRead = level
                 value = rowValue(percent, levelName, millivolts)
-                if (arrival is None and value is not None and at >= slotStart):
-                    arrival = level
+                if (value is not None):
+                    level = (percent, levelName, millivolts)
+                    lastRead = level
+                    if (arrival is None and at >= slotStart):
+                        arrival = level
                 # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
                 if (peaks and value is not None and at >= slotStart):
                     # the charges are in time order too, so one the readings have passed stays behind
