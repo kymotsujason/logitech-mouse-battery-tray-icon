@@ -1223,6 +1223,22 @@ class UPowerWakeTests(RecorderCase):
         self.assertEqual(self.recorder.entries[OTHER].unsavedRows, [])
         self.assertEqual([(s[3], s[4], s[6]) for s in self.steps()], [(80, 79, 0), (79, 78, 0)])
 
+    def testAFailedTrackLookupKeepsTheWakeFlagTheQueueStartedWith(self):
+        self.seed("upower", OTHER)
+        with self.failOpening():
+            self.upower(0, 80)
+            self.upower(1800, 79)
+            self.upower(3600, 78)
+            self.upowerMarker(3700, history.ORIGIN_ASLEEP)
+            self.upowerMarker(4000, history.ORIGIN_WAKE)
+            self.recorder.setWakeSupport(OTHER, True, source=history.SOURCE_UPOWER)
+        self.clock.now = START + 4700
+        self.failQuery(sqlite3.OperationalError("disk I/O error"), "from tracks join sessions")
+        self.recorder.tick()
+        self.assertEqual(len(self.failedQueries), 1)
+        self.at(4700 + history.OPEN_RETRY_SECONDS)
+        self.assertEqual([(s[3], s[4], s[6]) for s in self.steps()], [(80, 79, 0), (79, 78, 0)])
+
 
 class SourceBoundaryTests(RecorderCase):
     def testAHidppRiseAfterAUPowerReadingInfersNoCharge(self):

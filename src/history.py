@@ -1388,8 +1388,8 @@ class MouseEntry:
         self.retryAt = None
         # a save of the rows waiting failed, so only the retry wait, a handover, or a stop tries them again
         self.queueFailed = False
-        # the wake flag and source the mouse's row held before the load that first tried the rows waiting saved anything, which those rows are judged with
-        self.loadedWake = (False, None)
+        # the wake flag and source the mouse's row held when the rows waiting were first loaded, which those rows are judged with, captured once per queue and cleared when the queue saves or is dropped
+        self.loadedWake = None
 
 
 class Recorder(QObject):
@@ -1745,6 +1745,7 @@ class Recorder(QObject):
             printLine("Mouse " + hidpp.escapedText(entry.key) + " lost " + ("a row" if count == 1 else str(count) + " rows") + " the history didn't take when it moved to " + source)
         entry.unsavedRows = []
         entry.queueFailed = False
+        entry.loadedWake = None
         # the wake flag belongs to the source that sent it, while reports on its own are about the mouse
         entry.pendingFlags.pop("wakeSupport", None)
         entry.source = source
@@ -2152,6 +2153,7 @@ class Recorder(QObject):
     def saveUnsaved(self, entry, flags):
         rows = entry.unsavedRows
         if (not rows):
+            entry.loadedWake = None
             return True
         try:
             dated = self.datedRows(entry, rows)
@@ -2189,7 +2191,7 @@ class Recorder(QObject):
             with self.store.transaction():
                 cursor = db.execute("insert into mice (key, name, source, firstSeen, reportsItselfSince, wakeSupport) values (?, ?, ?, ?, ?, ?)", (entry.key, entry.name, entry.source, firstSeen, entry.track.reportsItselfSince, int(entry.track.wakeSupport)))
             entry.mouseId = cursor.lastrowid
-            if (not entry.queueFailed):
+            if (entry.loadedWake is None):
                 entry.loadedWake = (False, None)
             entry.savedSource = entry.source
             entry.savedWakeSupport = bool(entry.track.wakeSupport)
@@ -2200,8 +2202,7 @@ class Recorder(QObject):
             track = Track(entry.track.wakeSupport, entry.track.reportsItselfSince)
         else:
             entry.mouseId = found[0]
-            # a load before this one, whose queue save failed, may have saved a flag from after the rows still waiting
-            if (not entry.queueFailed):
+            if (entry.loadedWake is None):
                 entry.loadedWake = (bool(found[2]), found[3])
             entry.savedSource = found[3]
             entry.savedWakeSupport = bool(found[2])
@@ -2347,6 +2348,7 @@ class Recorder(QObject):
         entry.carried = None
         entry.retryAt = None
         entry.queueFailed = False
+        entry.loadedWake = None
         entry.track = track
         if (savesSource):
             # each saved switch gets its line, while say would skip one that repeats an earlier switch in this run
