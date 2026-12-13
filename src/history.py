@@ -2185,7 +2185,8 @@ class Recorder(QObject):
             self.store.say("More new mice showed up than the history adds at once, so some aren't saved yet", FAILED_NEW_MICE)
             return
         if (found is None):
-            firstSeen = int(self.clock())
+            # a mouse saved first after an outage was seen when its first row waiting came
+            firstSeen = min([int(self.clock())] + [row.at for row in entry.unsavedRows[:1]])
             with self.store.transaction():
                 cursor = db.execute("insert into mice (key, name, source, firstSeen, reportsItselfSince, wakeSupport) values (?, ?, ?, ?, ?, ?)", (entry.key, entry.name, entry.source, firstSeen, entry.track.reportsItselfSince, int(entry.track.wakeSupport)))
             entry.mouseId = cursor.lastrowid

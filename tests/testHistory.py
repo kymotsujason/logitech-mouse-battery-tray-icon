@@ -3573,6 +3573,14 @@ class RecorderTests(RecorderCase):
         self.assertEqual(len([row for row in self.rows() if row[1] in history.READING_ORIGINS]), history.UNSAVED_ROWS)
         self.assertLess(saved, 1.0)
 
+    def testANewMouseSavedAfterAnOutageIsFirstSeenAtItsFirstQueuedRow(self):
+        with self.failOpening():
+            self.event(0, 40)
+            self.event(600, 38)
+        self.at(1300)
+        self.assertEqual(self.recorder.entries[KEY].unsavedRows, [])
+        self.assertEqual(self.recorder.summary(KEY)["firstSeen"], START)
+
     def testAQueuePastTheCapSavesTheReadingThatLoadsIt(self):
         entry = self.queueChanges(history.UNSAVED_ROWS + 1)
         self.event(22000, 40, 1, 1)
