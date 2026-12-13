@@ -3764,13 +3764,18 @@ class RecorderTests(RecorderCase):
 
     def testAMouseBackBeforeItsQueueSavesStays(self):
         self.queueChanges(3)
+        # a mouse that stays gone saves in the same retry, so only the returning one is kept
         with self.failOpening():
+            self.event(50, 70, key=OTHER)
             self.marker(80, history.ORIGIN_GAP)
+            self.marker(80, history.ORIGIN_GAP, key=OTHER)
             self.recorder.forget(KEY)
+            self.recorder.forget(OTHER)
             self.event(90, 50)
         self.at(700)
-        self.assertIn(KEY, self.recorder.entries)
+        self.assertEqual((KEY in self.recorder.entries, OTHER in self.recorder.entries), (True, False))
         self.assertEqual(self.rows()[-1][:3], (90, history.ORIGIN_EVENT, 50))
+        self.assertIn((80, history.ORIGIN_GAP, None), [row[:3] for row in self.rows()])
 
     def removeFromBothSources(self, order):
         # UPower's reading is older than HID++'s, so it never takes the key, and the gap waits to save
