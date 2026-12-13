@@ -3037,7 +3037,7 @@ class RecorderTests(RecorderCase):
         self.assertFalse(self.recorder.entries[KEY].loaded)
         self.assertFalse(self.recorder.summary(KEY)["wakeSupport"])
 
-    def testAFailedHidppLookupForAUPowerReadingDropsItAndAsksAgain(self):
+    def testAFailedHidppLookupForAUPowerReadingKeepsItUnsavedAndAsksAgain(self):
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime, startupWait=60)
         # the key is saved as UPower's, so only the failed lookup keeps UPower from claiming it in the startup wait

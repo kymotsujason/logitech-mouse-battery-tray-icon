@@ -1037,7 +1037,7 @@ class Track:
         self.step = None
         self.rises = 0
         self.lastPower = None
-        # the newest saved percents, all in fives while the mouse may report in steps of 5, which a load fills from the readings the same way, so a restart doesn't change what counts as coarse
+        # the newest saved percents, all in fives while the mouse may report in steps of 5, which a load restores from the saved column and only fills from the newest readings when that is missing, so a restart doesn't change what counts as coarse and a switch of source doesn't compare across sources
         self.percents = deque(maxlen=COARSE_READINGS)
         self.coarse = True
         # a rise across a rest saved as a charge that can still turn out to be a rebound

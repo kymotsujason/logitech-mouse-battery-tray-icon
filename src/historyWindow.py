@@ -1234,7 +1234,7 @@ class HistoryWindow(QWidget):
         self.lastFetch = {}
         self.upowerChangedAt = {}
         self.upowerSeen = {}
-        # the reading each UPower mouse was last asked for again, so a service that never saves it costs one more ask instead of one every gap
+        # the reading each UPower mouse was last asked for again, with how many times, so a service that never saves it costs UPOWER_ASKS more asks instead of one every gap
         self.upowerAskedAgain = {}
         # the tray hears UPower before the window is built, so a refresh that leaves the reading alone isn't taken for a change
         for mouse in mouseList.mice:
