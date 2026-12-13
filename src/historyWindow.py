@@ -1723,6 +1723,9 @@ class HistoryWindow(QWidget):
         mouse = next((each for each in self.mouseList.mice if each.key == key), None)
         if (mouse is None or mouse.upowerPath is None or not mouse.readFromUPower or mouse.reading is None):
             return
+        # a mouse the service reads over HID++ answers from HID++ rows, which never show UPower's reading, while one it handed to UPower answers with UPower's source
+        if (mouse.nodePath is not None and reply.summary.get("source") == history.SOURCE_HIDPP):
+            return
         asked = self.upowerAskedAgain.get(key)
         count = asked[1] if (asked is not None and asked[0] == mouse.reading) else 0
         if (reply.newestLevel == (mouse.reading.percent, mouse.reading.level) or count >= UPOWER_ASKS):

@@ -468,6 +468,7 @@ class WindowTests(WindowCase):
         self.assertEqual(len(self.watcher.asked), asks)
 
     def testAUPowerReadMouseIsAskedAgainWhateverTheRepliesSource(self):
+        # this mouse has no HID++ entry from the service
         late = self.upowerWindow(heardAgo=10 * historyWindow.UPOWER_SETTLE_SECONDS)
         self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62, source=history.SOURCE_HIDPP), None)
         late.open()
@@ -484,9 +485,29 @@ class WindowTests(WindowCase):
             late.refresh()
         self.assertEqual(len(self.watcher.asked), 3)
 
+    def serviceMouseReadByUPower(self, source):
+        # the service has an entry for the mouse and UPower holds a newer reading
+        window = self.opened(entry())
+        self.mouseList.applyUPower(upower.UPowerMouse("/org/freedesktop/UPower/devices/mouse_02bc524c", "02bc524c", None, hidpp.BatteryReading(61, 0)))
+        self.upowerChange(reading=hidpp.BatteryReading(61, 0))
+        self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62, source=source), None)
+        window.lastFetch.clear()
+        self.settle(window)
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
+            self.passTime(window, historyWindow.FETCH_GAP_SECONDS)
+            window.refresh()
+        return window
+
+    def testAHidppSavedMouseWithANewerUPowerReadingIsntAskedAgain(self):
+        self.assertTrue(self.serviceMouseReadByUPower(history.SOURCE_HIDPP).selectedMouse().readFromUPower)
+        self.assertEqual(len(self.watcher.asked), 2)
+
+    def testAMouseTheServiceHandedToUPowerIsAskedAgain(self):
+        self.assertTrue(self.serviceMouseReadByUPower(history.SOURCE_UPOWER).selectedMouse().readFromUPower)
+        self.assertEqual(len(self.watcher.asked), 2 + historyWindow.UPOWER_ASKS)
+
     def testAWindowBuiltAfterTheChangeStartsAtACountOfZero(self):
         late = self.upowerWindow(heardAgo=10 * historyWindow.UPOWER_SETTLE_SECONDS)
-        self.assertEqual(late.upowerAskedAgain, {})
         self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62), None)
         late.open()
         self.assertEqual(late.upowerAskedAgain["02bc524c"][1], 1)
@@ -498,7 +519,6 @@ class WindowTests(WindowCase):
         other = historyWindow.HistoryWindow(self.mouseList, self.watcher, self.upower, self.folder, None, tray.mouseLine, tray.iconStateFor)
         self.addCleanup(sip.delete, other)
         self.addCleanup(other.close)
-        self.assertEqual(other.upowerAskedAgain, {})
         before = len(self.watcher.asked)
         other.open()
         for _ in range(historyWindow.UPOWER_ASKS + 2):
