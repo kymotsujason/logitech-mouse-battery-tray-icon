@@ -1330,9 +1330,10 @@ class MouseEntry:
         self.key = key
         self.persist = persist
         self.name = None
-        # the source that owns the key this run, and the one the mouse's row has saved
+        # the source that owns the key this run, and the one the mouse's row has saved with that source's wake flag
         self.source = None
         self.savedSource = None
+        self.savedWakeSupport = None
         self.mouseId = None
         self.loaded = False
         self.track = Track()
@@ -1569,7 +1570,19 @@ class Recorder(QObject):
         return True
 
     def applyOwnerFlag(self, entry):
-        pass
+        # a UPower flag says its link drops on sleep while a HID++ one says the mouse has the wake feature, so the track only takes its owner's own flag
+        state = self.sources.get(entry.key, {}).get(entry.source)
+        flag = UNSET if state is None else state.flag
+        saved = bool(entry.savedWakeSupport)
+        if (flag is UNSET):
+            entry.track.wakeSupport = saved and entry.source == entry.savedSource
+            entry.track.wakesUnseen = False
+        elif (flag is None):
+            entry.track.wakeSupport = saved and entry.savedSource == SOURCE_HIDPP
+            entry.track.wakesUnseen = True
+        else:
+            entry.track.wakeSupport = flag
+            entry.track.wakesUnseen = False
 
     def noteQuiet(self, key, source, arrived):
         state = self.sourceState(key, source)
@@ -1673,10 +1686,16 @@ class Recorder(QObject):
         if (not entry.persist):
             if (not self.claimPath(entry, source)):
                 return
-        elif (not self.admit(entry, source, EVENT_FLAG, self.monotonic())):
-            return
+        else:
+            # the call is kept for its source even when another owns the key, so it's the flag that source brings when it takes the key
+            self.sourceState(key, source).flag = supported
+            if (not self.admit(entry, source, EVENT_FLAG, self.monotonic())):
+                return
         if (supported is None):
             entry.track.wakesUnseen = True
+            # a flag this source sent earlier in the run isn't saved yet while the row names the other source, so it can't stand in for the one that didn't answer
+            if (entry.source != entry.savedSource):
+                entry.track.wakeSupport = False
             self.ensureLoaded(entry)
             return
         if (entry.track.wakesUnseen and entry.track.step is not None):
@@ -1696,11 +1715,17 @@ class Recorder(QObject):
         except sqlite3.Error as error:
             self.writeFailed(entry, error)
             return
+        if ("wakeSupport" in entry.pendingFlags):
+            entry.savedWakeSupport = bool(entry.pendingFlags["wakeSupport"])
         entry.pendingFlags = {}
 
     def writeFlags(self, db, entry):
         if ("wakeSupport" in entry.pendingFlags):
-            db.execute("update mice set wakeSupport = ? where id = ?", (int(entry.pendingFlags["wakeSupport"]), entry.mouseId))
+            if (entry.source == entry.savedSource):
+                db.execute("update mice set wakeSupport = ? where id = ?", (int(entry.pendingFlags["wakeSupport"]), entry.mouseId))
+            else:
+                # the row's flag belongs to the source it names, so this one is saved with its own source's first reading instead, from the track
+                del entry.pendingFlags["wakeSupport"]
         if ("reportsItselfSince" in entry.pendingFlags):
             DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents).updateReportsItself(entry.pendingFlags["reportsItselfSince"])
 
@@ -1976,6 +2001,7 @@ class Recorder(QObject):
                 cursor = db.execute("insert into mice (key, name, source, firstSeen, reportsItselfSince, wakeSupport) values (?, ?, ?, ?, ?, ?)", (entry.key, entry.name, entry.source, firstSeen, entry.track.reportsItselfSince, int(entry.track.wakeSupport)))
             entry.mouseId = cursor.lastrowid
             entry.savedSource = entry.source
+            entry.savedWakeSupport = bool(entry.track.wakeSupport)
             entry.runSince = firstSeen
             entry.runAfter = None
             # a row made after some were left out means they're being saved again
@@ -1984,13 +2010,15 @@ class Recorder(QObject):
         else:
             entry.mouseId = found[0]
             entry.savedSource = found[3]
+            entry.savedWakeSupport = bool(found[2])
             track = Track(bool(found[2]), found[1])
             # a flag change made while the history wasn't open is newer than the saved one
-            track.wakeSupport = entry.pendingFlags.get("wakeSupport", track.wakeSupport)
             track.reportsItselfSince = entry.pendingFlags.get("reportsItselfSince", track.reportsItselfSince)
             with self.store.transaction():
                 db.execute("update mice set name = coalesce(?, name) where id = ?", (entry.name, entry.mouseId))
                 self.writeFlags(db, entry)
+            if ("wakeSupport" in entry.pendingFlags):
+                entry.savedWakeSupport = bool(entry.pendingFlags["wakeSupport"])
             saved = savedTrack(db, entry.mouseId, self.store.trackPercents)
             if (saved is not None):
                 track.last = Row(*(saved[name] for name in ("at", "origin", "percent", "level", "charging", "power", "millivolts")))
@@ -2017,10 +2045,11 @@ class Recorder(QObject):
             entry.needsGap = True
         entry.runTracked = True
         track.boundary = True
-        track.wakesUnseen = entry.track.wakesUnseen
         entry.track = track
         entry.loaded = True
         entry.pendingFlags = {}
+        # the saved row's flag can be another source's, so the owner's own call from this run goes over it
+        self.applyOwnerFlag(entry)
 
     def loadOpenSession(self, db, mouseId, saved, now, elapsed):
         found = db.execute("select id, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
@@ -2078,10 +2107,11 @@ class Recorder(QObject):
                     if (entry.nameChanged):
                         db.execute("update mice set name = ? where id = ?", (entry.name, entry.mouseId))
                     self.writeFlags(db, entry)
-                    # only a reading saves a new source, so a claim with nothing but a marker or a flag leaves the saved one
+                    # only a reading saves a new source, so a claim with nothing but a marker or a flag leaves the saved one, and the flag goes with it since it's that source's own
                     savesSource = rowSource is not None and entry.savedSource != entry.source
+                    savedFlag = entry.track.wakeSupport
                     if (savesSource):
-                        db.execute("update mice set source = ? where id = ?", (entry.source, entry.mouseId))
+                        db.execute("update mice set source = ?, wakeSupport = ? where id = ?", (entry.source, int(savedFlag), entry.mouseId))
                     track = entry.track.copy()
                     if (entry.needsGap and row.origin != ORIGIN_GAP):
                         track.applyMarker(Row(row.at, ORIGIN_GAP, elapsed=row.elapsed), writer)
@@ -2094,12 +2124,16 @@ class Recorder(QObject):
                 return
             entry.needsGap = False
             entry.nameChanged = False
+            if ("wakeSupport" in entry.pendingFlags):
+                entry.savedWakeSupport = bool(entry.pendingFlags["wakeSupport"])
             entry.pendingFlags = {}
             entry.unsaved = None
             entry.retryAt = None
             entry.track = track
             if (savesSource):
+                self.store.say("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
                 entry.savedSource = entry.source
+                entry.savedWakeSupport = bool(savedFlag)
             if (entry.runTracked):
                 entry.runSince = row.at if entry.runSince is None else min(entry.runSince, row.at)
                 entry.runTracked = entry.runAfter is None or entry.runSince > entry.runAfter
@@ -2226,18 +2260,20 @@ def readSummary(db, entry, key, now, sessionSource=False):
     mouseId, name, source, firstSeen, reportsItselfSince, wakeSupport = found
     summary = emptyHistory(key)
     summary.update({"name": name, "source": source, "firstSeen": firstSeen, "reportsItself": reportsItselfSince is not None, "wakeSupport": bool(wakeSupport)})
-    if (entry is not None and entry.loaded):
+    # memory holds the owner's flags, which go over the saved row only while it names the owner, so one source's flag never shows as the other's
+    owned = entry is not None and entry.source == source
+    if (owned and entry.loaded):
         # a flag change that couldn't be saved yet is in memory, and the next transaction that succeeds saves it
         summary["reportsItself"] = entry.track.reportsItselfSince is not None
         summary["wakeSupport"] = entry.track.wakeSupport
-    elif (entry is not None):
+    elif (owned):
         # a track that was never loaded holds defaults, so only the changes waiting to be saved go over the saved row
         if ("reportsItselfSince" in entry.pendingFlags):
             summary["reportsItself"] = entry.pendingFlags["reportsItselfSince"] is not None
         if ("wakeSupport" in entry.pendingFlags):
             summary["wakeSupport"] = bool(entry.pendingFlags["wakeSupport"])
     # a lookup that hasn't answered keeps the saved wakeSupport, while no drop can be measured until one does
-    summary["wakesVisible"] = entry is None or not entry.track.wakesUnseen
+    summary["wakesVisible"] = not owned or not entry.track.wakesUnseen
     summary["open"] = openSummary(db, mouseId)
     # sessions are numbered in the order they were saved, which their dates lose once a reboot sets the clock back behind them, and the wear checks compare the first sessions with the newest
     # the wear check compares sessions of the source reading the mouse now, so a switch can't set one source's pace against the other's, and a session saved with no source yet counts as that source

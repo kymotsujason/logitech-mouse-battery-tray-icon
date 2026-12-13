@@ -1408,6 +1408,153 @@ class OwnershipTests(RecorderCase):
             self.assertEqual(db.execute("select count(*) from mice").fetchone()[0], 0)
 
 
+class OwnerFlagTests(RecorderCase):
+    def flags(self, key=KEY):
+        with self.db() as db:
+            return db.execute("select source, wakeSupport from mice where key = ?", (key,)).fetchone()
+
+    def testUPowerClaimingAHidppKeySavesItsOwnFlag(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(0, 50)
+        self.recorder.forget(KEY)
+        self.upower(600, 48)
+        self.upower(1200, 47)
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.assertFalse(self.recorder.entries[KEY].track.wakeSupport)
+
+    def testHidppClaimingAUPowerKeyWithAnUnansweredLookupSavesNoUPowerFlag(self):
+        self.recorder.setWakeSupport(KEY, True, source=history.SOURCE_UPOWER)
+        self.upower(0, 50)
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        self.recorder.setWakeSupport(KEY, None)
+        self.event(600, 49)
+        self.assertEqual(self.flags(), ("hidpp", 0))
+        self.assertTrue(self.recorder.entries[KEY].track.wakesUnseen)
+
+    def testAnUnansweredLookupAfterAHidppFlagOnAUPowerKeySavesNoFlag(self):
+        # the newest call didn't answer and HID++ has no saved flag to keep, so the earlier true isn't saved
+        self.upower(0, 50)
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        self.recorder.setWakeSupport(KEY, True)
+        self.recorder.setWakeSupport(KEY, None)
+        self.event(600, 49)
+        self.assertEqual(self.flags(), ("hidpp", 0))
+        self.assertTrue(self.recorder.entries[KEY].track.wakesUnseen)
+
+    def testAHidppFlagOnAUPowerKeyWaitsForAHidppReading(self):
+        self.upower(0, 50)
+        self.recorder.setWakeSupport(KEY, True)
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.marker(100, history.ORIGIN_WAKE)
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.event(200, 49)
+        self.assertEqual(self.flags(), ("hidpp", 1))
+
+    def testAHidppOwnersFlagOnAUPowerKeyIsntSavedByALoadSaveFlagsOrAMarker(self):
+        self.upower(0, 50)
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        # the claim loads the entry, so load's own flag write runs first
+        self.recorder.setWakeSupport(KEY, True)
+        self.assertEqual(self.flags(), ("upower", 0))
+        entry = self.recorder.entries[KEY]
+        self.assertTrue(entry.loaded)
+        self.recorder.setWakeSupport(KEY, True)
+        self.assertEqual(self.flags(), ("upower", 0))
+        with self.locked():
+            self.recorder.setWakeSupport(KEY, True)
+        self.assertEqual(entry.pendingFlags, {"wakeSupport": True})
+        self.marker(100, history.ORIGIN_WAKE)
+        self.assertEqual(self.rows()[-1][:2], (100, history.ORIGIN_WAKE))
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.assertEqual(entry.pendingFlags, {})
+        self.assertFalse(self.recorder.waitsToSave(entry))
+        self.event(200, 49)
+        self.assertEqual(self.flags(), ("hidpp", 1))
+
+    def testAUPowerForgetKeepsHidppsFlagCall(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.upower(0, 50)
+        # UPower's own flag is saved under it, so HID++'s true can only come from the call it made
+        self.recorder.setWakeSupport(KEY, False, source=history.SOURCE_UPOWER)
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        self.event(600, 49)
+        self.assertEqual(self.flags(), ("hidpp", 1))
+
+    def testAReloadBeforeTheFirstSavedRowKeepsTheOwnersFlag(self):
+        self.event(0, 50)
+        self.recorder.forget(KEY)
+        self.recorder.setWakeSupport(KEY, True, source=history.SOURCE_UPOWER)
+        self.assertEqual(self.flags(), ("hidpp", 0))
+        entry = self.recorder.entries[KEY]
+        self.recorder.unload(entry)
+        self.assertTrue(self.recorder.ensureLoaded(entry))
+        self.assertTrue(entry.track.wakeSupport)
+        self.assertEqual(self.flags(), ("hidpp", 0))
+        self.upower(600, 48)
+        self.assertEqual(self.flags(), ("upower", 1))
+
+    def testTheOldOwnersPendingFlagsAreSortedAtAHandover(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(0, 50)
+        self.upower(600, 48)
+        entry = self.recorder.entries[KEY]
+        with self.locked():
+            entry.pendingFlags = {"reportsItselfSince": START + 300, "wakeSupport": True}
+            self.asleep(700)
+            self.assertEqual(entry.source, history.SOURCE_UPOWER)
+            self.assertEqual(entry.pendingFlags, {"reportsItselfSince": START + 300})
+        self.at(700 + history.OPEN_RETRY_SECONDS)
+        self.assertEqual(self.flags(), ("upower", 0))
+        self.assertEqual(self.rows()[-1][1:3], (history.ORIGIN_UPOWER, 48))
+        with self.db() as db:
+            self.assertEqual(db.execute("select reportsItselfSince from mice where key = ?", (KEY,)).fetchone()[0], START + 300)
+
+    def testALockedDatabaseDuringAHandoverLeavesTheSavedSource(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        with self.locked():
+            self.asleep(700)
+            self.at(710)
+        self.assertEqual(self.flags()[0], "hidpp")
+        self.upower(1300, 47)
+        self.at(1400)
+        self.assertEqual(self.flags()[0], "upower")
+
+    def testTheSummaryShowsTheOwnersFlagOnlyWhileItsTheSavedSource(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(0, 50)
+        self.recorder.forget(KEY)
+        self.recorder.setWakeSupport(KEY, False, source=history.SOURCE_UPOWER)
+        self.recorder.entries[KEY].track.reportsItselfSince = START
+        summary = self.recorder.summary(KEY)
+        self.assertEqual((summary["source"], summary["wakeSupport"], summary["reportsItself"]), ("hidpp", True, False))
+        self.upower(600, 48)
+        summary = self.recorder.summary(KEY)
+        self.assertEqual((summary["source"], summary["wakeSupport"], summary["reportsItself"]), ("upower", False, True))
+        # the other way, a lookup HID++ hasn't answered doesn't hide wakes on a row that still names UPower
+        self.upower(0, 50, key=OTHER)
+        self.recorder.forget(OTHER, source=history.SOURCE_UPOWER)
+        self.recorder.setWakeSupport(OTHER, None)
+        summary = self.recorder.summary(OTHER)
+        self.assertEqual((summary["source"], summary["wakesVisible"]), ("upower", True))
+        self.event(1200, 49, key=OTHER)
+        summary = self.recorder.summary(OTHER)
+        self.assertEqual((summary["source"], summary["wakesVisible"]), ("hidpp", False))
+
+    def testTheSourceChangeLineShowsAKeysControlCharactersAsEscapes(self):
+        key = "dev\nforged\x1b[2j\u2028x\\n"
+        self.event(0, 50, key=key)
+        self.upower(600, 48, key=key)
+        self.assertEqual(self.errors.getvalue(), "")
+        self.asleep(700, key=key)
+        self.at(710)
+        shown = "dev\\nforged\\x1b[2j\\u2028x\\\\n"
+        self.assertEqual(self.errors.getvalue(), "Mouse " + shown + "'s history now comes from upower instead of hidpp\n")
+        self.event(800, 49, key=key)
+        self.assertEqual(self.errors.getvalue().splitlines()[1:], ["Mouse " + shown + "'s history now comes from hidpp instead of upower"])
+
+
 class ClockStepTests(RecorderCase):
     def testAHeldRowIsWrittenOnTimeAfterTheWallClockStepsBack(self):
         self.event(0, 50)
