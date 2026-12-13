@@ -5717,6 +5717,20 @@ class SummaryTests(RecorderCase):
         slots, estimated = history.recentSlots(self.database, 1, int(START + 4 * hour), 2, hour)
         self.assertEqual([slot[1:4] for slot in slots], [[50, None, None], [50, None, None]])
 
+    def testALongSlotsReadingWithNoValueLeavesTheLevelCarriedOn(self):
+        hour = 60 * 60
+        self.addReadingRow(60, percent=50)
+        self.addRoughRow(hour + 60)
+        slots = history.spanSlots(self.database, 1, [(START, START + 2 * hour), (START + 2 * hour, START + 3 * hour)])
+        self.assertEqual([slot[1:3] for slot in slots], [[50, 50], [50, 50]])
+
+    def testAReadingWithNoValueBeforeALongRangeLeavesTheLevelCarriedIn(self):
+        hour = 60 * 60
+        self.addReadingRow(60, percent=50)
+        self.addRoughRow(hour + 60)
+        slots = history.spanSlots(self.database, 1, [(START + 2 * hour, START + 3 * hour)])
+        self.assertEqual([slot[1:3] for slot in slots], [[50, 50]])
+
     def testAnEstimateAfterAGapStartsFromTheLastReadingWithAValue(self):
         hour = 60 * 60
         self.addReadingRow(60, percent=50)

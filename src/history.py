@@ -2777,7 +2777,8 @@ def monthEdges(firstSeen, now):
 def spanSlots(db, mouseId, edges):
     if (not edges):
         return []
-    before = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, edges[0][0])).fetchone()
+    # a reading with no value, such as an incomplete UPower reply, says nothing about the level, so only a gap clears the one carried
+    before = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at < ? and (origin = 4 or (origin in (0, 1, 5) and " + VALUE_SQL + " is not null)) order by at desc, seq desc limit 1", (mouseId, edges[0][0])).fetchone()
     carried = None if before is None or before[0] == ORIGIN_GAP else before[1]
     slots = []
     for slot, (start, end) in enumerate(edges):
@@ -2785,7 +2786,7 @@ def spanSlots(db, mouseId, edges):
         limit = end + 1 if slot == len(edges) - 1 else end
         # each slot is a range scan on the primary key, so ten years of readings cost a few hundred indexed queries
         low, high = db.execute("select min(" + VALUE_SQL + "), max(" + VALUE_SQL + ") from readings where mouseId = ? and at >= ? and at < ? and origin in (0, 1, 5)", (mouseId, start, limit)).fetchone()
-        last = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at >= ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start, limit)).fetchone()
+        last = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at >= ? and at < ? and (origin = 4 or (origin in (0, 1, 5) and " + VALUE_SQL + " is not null)) order by at desc, seq desc limit 1", (mouseId, start, limit)).fetchone()
         charges = db.execute("select count(*) from sessions where mouseId = ? and kind = ? and startAt >= ? and startAt < ?", (mouseId, CHARGE, start, limit)).fetchone()[0]
         values = [value for value in (low, high, carried) if value is not None]
         slots.append([end, min(values), max(values), charges] if values else [end, None, None, charges])
