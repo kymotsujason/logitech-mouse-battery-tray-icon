@@ -1108,7 +1108,7 @@ class Track:
     def applyMarker(self, row, writer):
         writer.insertReading(row)
         self.boundary = True
-        # a gap ends the step in progress without saving it, while a wake or a sleep leaves it to be saved as not whole, and a rise still waiting to turn out a rebound or a rebound's settle wait lasts through it, since a receiver's link coming back writes one with the battery event of the same wake before it, and only a restart starts without them, while a load later in the same run takes them back from the last commit when its session and newest reading still match
+        # a gap ends the step in progress without saving it, while a wake or a sleep leaves it to be saved as not whole, and a rise still waiting to turn out a rebound or a rebound's settle wait lasts through it, since a receiver's link coming back writes one with the battery event of the same wake before it, and only a restart or a mouse found again after it left starts without them, while a load later in the same run takes them back from the last commit when its session and newest reading still match
         if (row.origin == ORIGIN_GAP):
             self.step = None
         elif (self.step is not None):
