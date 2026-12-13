@@ -5543,6 +5543,17 @@ class SummaryTests(RecorderCase):
         slots, estimated = history.recentSlots(self.database, 1, now, 60, history.SLOT_SECONDS, coarse=True, peaks=True)
         self.assertEqual(slots[0][1:], [80, None, None, True])
 
+    def testAChargedMonthSlotsPeakIgnoresTheLookbackRowsInsideItsCharge(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        now = int(START + 30 * 24 * 60 * 60)
+        halfDay = 12 * 60 * 60
+        first = now - 60 * halfDay
+        self.addSession(history.CHARGE, first - START - 3000, first - START + 3000, 70, 80)
+        self.addReadingRow(first - START - 1000, percent=100, charging=1)
+        self.addReadingRow(first - START + 2000, percent=80, charging=1)
+        slots, estimated = history.recentSlots(self.database, 1, now, 60, halfDay, coarse=True, peaks=True)
+        self.assertEqual(slots[0][1:], [80, None, None, True])
+
     def testAChargedMonthSlotNamesTheChargesOwnHighestReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=85)
@@ -5552,7 +5563,7 @@ class SummaryTests(RecorderCase):
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertEqual(slots[0][1:], [80, None, None, True])
 
-    def testAChargeSavedAcrossARestLeavesItsEdgeSlotsUncharged(self):
+    def testAChargeSavedAcrossARestMarksOnlyTheSlotItEndsIn(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         halfDay = 12 * 60 * 60
         self.addReadingRow(60, percent=40)
