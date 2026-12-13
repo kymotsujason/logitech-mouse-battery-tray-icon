@@ -1712,8 +1712,8 @@ class Recorder(QObject):
         for row in pending:
             self.process(entry, row)
         self.flushHeld(entry)
-        # the old owner's row the database didn't take is tried once more while it still owns the key, since a retry after the gap would save it as the new owner's
-        if (entry.unsaved is not None):
+        # the old owner's row and wake flag the database didn't take are tried once more while it still owns the key, since a retry after the gap would save them as the new owner's
+        if (entry.unsaved is not None or "wakeSupport" in entry.pendingFlags):
             self.retrySave(entry, self.monotonic())
         # a row still unsaved can't go in after the new owner's rows without breaking their order, so it's dropped
         entry.unsaved = None
@@ -2194,6 +2194,12 @@ class Recorder(QObject):
         rowSource = sourceOf(row.origin)
         if (rowSource is not None and rowSource != entry.source):
             return
+        # a newer reading takes the place of one the database didn't take, while a marker has no level to stand in for it, so that reading goes in ahead of the marker
+        if (row.origin in MARKER_ORIGINS and entry.unsaved is not None and entry.unsaved.origin in READING_ORIGINS):
+            self.retrySave(entry, self.monotonic())
+            if (entry.unsaved is not None):
+                self.keepInMemory(entry, row)
+                return
         saving = self.ensureLoaded(entry)
         if (saving and not self.takeBudget(entry)):
             # a row left out is handled like a failed write, so the next one saved follows a gap and nothing across it counts as whole

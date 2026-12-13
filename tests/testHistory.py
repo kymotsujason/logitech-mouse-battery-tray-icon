@@ -1493,6 +1493,35 @@ class OwnershipTests(RecorderCase):
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (710, history.ORIGIN_GAP, None), (710, history.ORIGIN_UPOWER, 45)])
         self.assertEqual(self.source(), "upower")
 
+    def testAnAsleepMarkerSavesTheUnsavedReadingFirst(self):
+        self.event(0, 50)
+        self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
+        self.event(600, 47)
+        self.upower(700, 45)
+        self.asleep(710)
+        self.at(1400)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47), (710, history.ORIGIN_ASLEEP, None), (710, history.ORIGIN_GAP, None), (710, history.ORIGIN_UPOWER, 45)])
+
+    def testAGapMarkerBeforeForgetSavesTheUnsavedReadingFirst(self):
+        # the order receivers.py and service.py use when a mouse goes away
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(605, 45)
+        self.marker(610, history.ORIGIN_GAP)
+        self.recorder.forget(KEY)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47), (610, history.ORIGIN_GAP, None), (610, history.ORIGIN_GAP, None), (610, history.ORIGIN_UPOWER, 45)])
+
+    def testAMarkerSavesTheNewOwnersUnsavedReadingAndItsSource(self):
+        self.upower(0, 50)
+        self.failQuery(sqlite3.OperationalError("full"), "update mice set source")
+        self.event(600, 48)
+        self.marker(700, history.ORIGIN_GAP)
+        self.recorder.forget(KEY)
+        self.at(1400)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_UPOWER, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 48), (700, history.ORIGIN_GAP, None)])
+        self.assertEqual(self.source(), "hidpp")
+
     def testTheFirstRowAfterAHandoverIsWrittenEvenAtTheSameLevel(self):
         self.upower(0, 50)
         self.event(600, 50)
@@ -1584,6 +1613,14 @@ class OwnerFlagTests(RecorderCase):
         self.event(600, 49)
         self.assertEqual(self.flags(), ("hidpp", 0))
         self.assertTrue(self.recorder.entries[KEY].track.wakesUnseen)
+
+    def testAHandoverSavesTheOldOwnersPendingFlagFirst(self):
+        self.upower(0, 50)
+        with self.locked():
+            self.recorder.setWakeSupport(KEY, True, source=history.SOURCE_UPOWER)
+        self.failQuery(sqlite3.OperationalError("full"), "update mice set source")
+        self.event(600, 48)
+        self.assertEqual(self.flags(), ("upower", 1))
 
     def testAHidppFlagOnAUPowerKeyWaitsForAHidppReading(self):
         self.upower(0, 50)
