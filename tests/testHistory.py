@@ -94,6 +94,18 @@ def corruption():
     return error
 
 
+def legacy(folder, statements):
+    # a history as fac27f9 wrote it, with the given rows in it
+    db = sqlite3.connect(os.path.join(folder, history.FILE_NAME))
+    with db:
+        for statement in FIXTURE_SCHEMA:
+            db.execute(statement)
+        db.execute("pragma user_version = 1")
+        for sql, parameters in statements:
+            db.execute(sql, parameters)
+    db.close()
+
+
 class RecorderCase(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp()
@@ -162,6 +174,30 @@ class RecorderCase(unittest.TestCase):
         return real
 
     @contextlib.contextmanager
+    def failingStatement(self, error, match):
+        # the store's own connection is made inside the open, so the wrapper goes on every connection made while it's patched
+        realConnect = sqlite3.connect
+        failed = []
+
+        class FailingConnection:
+            def __init__(self, real):
+                self.real = real
+
+            def execute(self, sql, *args):
+                if (match in sql and not failed):
+                    failed.append(sql)
+                    raise error
+                return self.real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+        def connect(*args, **kwargs):
+            return FailingConnection(realConnect(*args, **kwargs))
+        with mock.patch.object(sqlite3, "connect", connect):
+            yield failed
+
+    @contextlib.contextmanager
     def locked(self):
         # another process holding a write transaction on the file, which SQLite answers with SQLITE_BUSY once its busy wait runs out
         other = sqlite3.connect(os.path.join(self.folder, history.FILE_NAME), isolation_level=None)
@@ -199,6 +235,64 @@ class RecorderCase(unittest.TestCase):
 
 
 class StoreTests(RecorderCase):
+    def columns(self, table):
+        with self.db() as db:
+            return [row[1] for row in db.execute("pragma table_info(" + table + ")")]
+
+    def testAnOpenAddsTheSessionSourceAndTrackPercents(self):
+        self.assertTrue(self.recorder.available())
+        self.assertIn("source", self.columns("sessions"))
+        self.assertIn("percents", self.columns("tracks"))
+        self.assertTrue(self.recorder.store.sessionSource)
+        self.assertTrue(self.recorder.store.trackPercents)
+
+    def testSavedSessionsGetTheirMousesSourceWhenTheColumnIsAdded(self):
+        # a history written before the change, with one UPower mouse and its session
+        self.recorder.stop()
+        legacy(self.folder, [("insert into mice (id, key, source, firstSeen) values (1, ?, 'upower', ?)", (KEY, START)), ("insert into sessions (mouseId, kind, startAt, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 0, 0, 0, 0)", (START,))])
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        self.assertTrue(self.recorder.available())
+        with self.db() as db:
+            self.assertEqual(db.execute("select source from sessions").fetchall(), [("upower",)])
+
+    def testANullSessionSourceIsFilledAtEveryOpen(self):
+        self.event(0, 50)
+        with self.db() as db:
+            db.execute("update sessions set source = null")
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        self.assertTrue(self.recorder.available())
+        with self.db() as db:
+            self.assertEqual({row[0] for row in db.execute("select source from sessions")}, {"hidpp"})
+
+    def testAFailedColumnAddLeavesTheHistorySavingAndTheNextOpenAddsIt(self):
+        self.recorder.stop()
+        legacy(self.folder, [])
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+            self.assertTrue(self.recorder.available())
+        self.assertFalse(self.recorder.store.sessionSource)
+        self.event(0, 50)
+        self.assertEqual([row[2] for row in self.rows()], [50])
+        self.assertEqual(self.recorder.summary(KEY)["source"], "hidpp")
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        self.assertTrue(self.recorder.available())
+        self.assertIn("source", self.columns("sessions"))
+
+    def testAFailedBackfillLeavesTheColumnOut(self):
+        self.recorder.stop()
+        legacy(self.folder, [("insert into mice (id, key, source, firstSeen) values (1, ?, 'hidpp', ?)", (KEY, START)), ("insert into sessions (mouseId, kind, startAt, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 0, 0, 0, 0)", (START,))])
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        with self.failingStatement(sqlite3.OperationalError("database or disk is full"), "update sessions set source") as failed:
+            self.assertTrue(self.recorder.available())
+        # without these the test passes on a store that never tries the backfill
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(self.recorder.store.sessionSource)
+        self.assertNotIn("source", self.columns("sessions"))
+        self.assertTrue(self.recorder.store.canSave())
+        self.assertIn("Couldn't save to the history: ", self.errors.getvalue())
+
     def testANewDatabaseGetsItsSchemaAndVersion(self):
         self.assertTrue(self.recorder.available())
         with self.db() as db:
@@ -1460,18 +1554,12 @@ class ClockFrameTests(RecorderCase):
 
     def testAHistoryWrittenAtTheLoopsStartOpensAndKeepsEveryRow(self):
         self.recorder.stop()
-        path = os.path.join(self.folder, history.FILE_NAME)
-        db = sqlite3.connect(path)
-        with db:
-            for statement in FIXTURE_SCHEMA:
-                db.execute(statement)
-            db.execute("pragma user_version = 1")
-            db.execute("insert into mice (id, key, name, source, firstSeen, wakeSupport) values (1, ?, 'PRO X3 SUPERSTRIKE', 'hidpp', ?, 1)", (KEY, START))
-            for index in range(3):
-                db.execute("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, 0, ?, 0, 0, 0)", (START + 1800 * index, 80 - index))
-            db.execute("insert into sessions (mouseId, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 80, 3, 0, 0, 0)", (START,))
-            db.execute("insert into steps (mouseId, kind, at, seq, minutesPerPercent, fromPercent, toPercent, power, unbroken, session) values (1, 0, ?, 0, 30.0, 79, 78, 0, 1, 1)", (START + 3600,))
-        db.close()
+        statements = [("insert into mice (id, key, name, source, firstSeen, wakeSupport) values (1, ?, 'PRO X3 SUPERSTRIKE', 'hidpp', ?, 1)", (KEY, START))]
+        for index in range(3):
+            statements.append(("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, 0, ?, 0, 0, 0)", (START + 1800 * index, 80 - index)))
+        statements.append(("insert into sessions (mouseId, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 80, 3, 0, 0, 0)", (START,)))
+        statements.append(("insert into steps (mouseId, kind, at, seq, minutesPerPercent, fromPercent, toPercent, power, unbroken, session) values (1, 0, ?, 0, 30.0, 79, 78, 0, 1, 1)", (START + 3600,)))
+        legacy(self.folder, statements)
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
         saved = self.rows()
         self.clock.jump(4 * 60 * 60)
@@ -1486,8 +1574,11 @@ class ClockFrameTests(RecorderCase):
         with self.db() as db:
             self.assertEqual(db.execute("pragma user_version").fetchone()[0], 1)
             tables = {name: sql.lower() for name, sql in db.execute("select name, sql from sqlite_master where name not like 'sqlite_%'")}
-        # every table and index fac27f9 made is left as it was, so that release still reads the file
-        self.assertEqual([tables[name] for name in ("mice", "readings", "steps", "sessions", "sessionsByMouse")], [statement.lower() for statement in FIXTURE_SCHEMA])
+        # every table and index fac27f9 made is left as it was apart from the added session source, so that release still reads the file
+        expected = [statement.lower() for statement in FIXTURE_SCHEMA]
+        expected[3] = expected[3][:-1] + ", source text)"
+        self.assertEqual([tables[name] for name in ("mice", "readings", "steps", "sessions", "sessionsByMouse")], expected)
+        self.assertTrue(tables["tracks"].endswith(", percents text)"))
         # the saved step, and the two whole drops after the gap the restart left
         self.assertEqual(self.recorder.summary(KEY)["open"]["count"], 3)
 

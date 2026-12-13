@@ -291,6 +291,9 @@ class Store:
         # the last run's gaps go in before anything this open saves, since a row saved first would sit where the gap belongs
         self.caughtUp = False
         self.catchUpAt = None
+        # true once the open finds the column in the file, since a failed add leaves the history saving without it until the next open
+        self.sessionSource = False
+        self.trackPercents = False
         # counts the opens, so a mouse loaded from an earlier one is loaded again
         self.opened = 0
         self.beatAt = None
@@ -403,7 +406,10 @@ class Store:
                 self.db.execute("pragma user_version = " + str(SCHEMA_VERSION))
         self.opened += 1
         self.caughtUp = False
-        self.catchUp()
+        self.sessionSource = False
+        self.trackPercents = False
+        if (self.catchUp()):
+            self.addColumns()
         if (fullCheck):
             try:
                 os.remove(flag)
@@ -441,6 +447,26 @@ class Store:
         self.beatAt = self.monotonic()
         if (old and not empty):
             self.rebuild()
+        return True
+
+    def addColumns(self):
+        self.sessionSource = self.addColumn("sessions", "source", "text", "update sessions set source = (select source from mice where mice.id = sessions.mouseId) where source is null")
+        self.trackPercents = self.addColumn("tracks", "percents", "text")
+
+    def addColumn(self, table, column, definition, backfill=None):
+        # older releases name every column they write, so a new one comes without a new version, and the backfill runs at every open for the rows an older release inserted since
+        try:
+            with self.transaction():
+                columns = [row[1] for row in self.db.execute("pragma table_info(" + table + ")")]
+                if (column not in columns):
+                    self.db.execute("alter table " + table + " add column " + column + " " + definition)
+                if (backfill is not None):
+                    self.db.execute(backfill)
+        except sqlite3.Error as error:
+            if (isCorruption(error)):
+                raise
+            self.say("Couldn't save to the history: " + describe(error), FAILED_SAVE)
+            return False
         return True
 
     def rulesVersion(self):
