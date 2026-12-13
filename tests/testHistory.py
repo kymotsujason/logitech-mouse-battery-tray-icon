@@ -2911,6 +2911,19 @@ class ReportsItselfTests(RecorderCase):
         self.assertEqual((self.recorder.reportsItself(KEY), self.savedFlags()[0]), (False, None))
         self.assertEqual(self.rows()[-1][:3], (5000, history.ORIGIN_READ, 57))
 
+    def testAClearAtAStartupOutageClearsTheSavedFlag(self):
+        self.event(0, 60)
+        self.event(900, 59)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        with self.failOpening():
+            self.recorder.setWakeSupport(KEY, True)
+            self.marker(1000, history.ORIGIN_GAP)
+            self.event(1000, 59, origin=history.ORIGIN_READ)
+            self.event(1200, 55, origin=history.ORIGIN_READ)
+        self.at(1800)
+        self.assertEqual((self.recorder.reportsItself(KEY), self.savedFlags()[0]), (False, None))
+
     def testAFlagSetWhileTheHistoryIsDownIsSavedForAMouseAlreadySaved(self):
         self.event(0, 60)
         self.recorder.stop()

@@ -1952,7 +1952,8 @@ class Recorder(QObject):
     def checkMissedStep(self, entry, row):
         base = entry.latest
         # a read after a marker isn't compared, since the mouse may have charged elsewhere or while the PC was off
-        if (entry.track.reportsItselfSince is None or base is None or entry.latestBroken):
+        # memory knows the saved flag once the mouse loaded, while before that a clear goes in with the load
+        if ((entry.track.reportsItselfSince is None and entry.mouseId is not None) or base is None or entry.latestBroken):
             return
         if (base.percent is None or row.percent is None or abs(row.percent - base.percent) < CLEAR_POINTS):
             return
