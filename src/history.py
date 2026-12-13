@@ -1108,7 +1108,7 @@ class Track:
         # a session an older release kept open across a takeover can hold the other source's readings while it's labeled with its first one's
         mislabeled = self.session is not None and self.session.source != rowSource
         if ((previous is not None and sourceOf(previous.origin) != rowSource) or mislabeled):
-            # the two sources measure the level their own ways, so a reading from the other one is compared with nothing, as the first after a gap is
+            # the two sources measure the level their own ways, so a reading from the other one is compared with nothing, while the first after a gap is still compared with the last reading so a charge across the gap is seen
             self.crossSource(writer)
             previous = None
             boundary = True

@@ -5891,11 +5891,19 @@ class SummaryTests(RecorderCase):
         with self.recorder.store.transaction():
             self.database.executemany("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, 0, 50, ?, 0, 0)", [(START + i * 60, i % 2) for i in range(16000)])
             self.database.executemany("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, 1, ?, ?, 50, 50, 0, 1, 0, 0, 0, 'hidpp')", [(START + i * 60, START + i * 60) for i in range(1, 16000, 2)])
+        # one real charge after them, so a read that never finds a charge can't pass
+        end = 16000 * 60
+        self.addSession(history.CHARGE, end, end + 600, 60, 80, readingCount=2)
+        self.addReadingRow(end + 300, percent=70, charging=1)
+        self.addReadingRow(end + 600, percent=80, charging=1)
         began = time.monotonic()
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertLess(time.monotonic() - began, 1)
         self.assertEqual(len(slots), 60)
-        self.assertEqual({tuple(slot[1:]) for slot in slots}, {(50, None, None, False)})
+        charged = (end + 600) // (12 * 60 * 60)
+        self.assertEqual({tuple(slot[1:]) for slot in slots[:charged]}, {(50, None, None, False)})
+        self.assertEqual(slots[charged][1:], [80, None, None, True])
+        self.assertEqual({tuple(slot[1:]) for slot in slots[charged + 1:]}, {(80, None, None, False)})
 
     def testAChargedMonthSlotNamesTheChargesOwnHighestReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
@@ -5919,7 +5927,8 @@ class SummaryTests(RecorderCase):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addRoughRow(60, level="low")
         self.addSession(history.CHARGE, 2 * 60 * 60, 5 * 60 * 60, 10, 90)
-        # both are inside the charge, and the later one is lower by height while its name sorts after the higher one
+        # all three are inside the charge, the higher one has to replace the lower one before it, and the later one is lower by height while its name sorts after the higher one
+        self.addRoughRow(2 * 60 * 60 + 600, level="low")
         self.addRoughRow(3 * 60 * 60, level="good")
         self.addRoughRow(5 * 60 * 60, level="normal")
         self.addRoughRow(11 * 60 * 60, level="low")
