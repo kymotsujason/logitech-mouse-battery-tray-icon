@@ -4064,7 +4064,7 @@ class SummaryTests(RecorderCase):
             self.addStep(charge, history.CHARGE, j + 1, 2.0, 30 + j, 31 + j)
         self.assertEqual(self.recorder.summary(KEY)["charge"], [])
 
-    def testLargeStepDropsWaitForTheFirstWakeOfTheNewestRun(self):
+    def testLargeStepDropsWaitForTheFirstWakeOfTheirOwnRun(self):
         # UPower, then HID++ with a wake, then UPower again whose discharge began before UPower's own first wake
         self.addSession(history.DISCHARGE, 0, 900, source="upower")
         self.addSession(history.DISCHARGE, 1000, 1900, source="hidpp")
@@ -4081,6 +4081,37 @@ class SummaryTests(RecorderCase):
         self.assertNotEqual([drop for drop in drops if drop[0] == newest], [])
         estimates, drops = history.largeStepFigures(self.database, 1, "upower")
         self.assertEqual([drop for drop in drops if drop[0] == newest], [])
+
+    def upowerStepDischarge(self, startAt):
+        # a whole UPower step at 75, settled half an hour after the start and fallen into and out of
+        session = self.addSession(history.DISCHARGE, startAt, startAt + 9000, 80, 70, source="upower")
+        self.addReadingRow(startAt + 1, history.ORIGIN_UPOWER, 80)
+        self.addReadingRow(startAt + 2000, history.ORIGIN_UPOWER, 75)
+        self.addReadingRow(startAt + 2600, history.ORIGIN_UPOWER, 70)
+        return session
+
+    def testASwitchBackKeepsTheEarlierRunsLargeStepDrops(self):
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        first = self.upowerStepDischarge(0)
+        self.addSession(history.DISCHARGE, 10000, 10900, source="hidpp")
+        self.addSession(history.DISCHARGE, 11000, 11900, source="upower")
+        self.assertNotEqual([drop for drop in history.largeStepFigures(self.database, 1)[1] if drop[0] == first], [])
+        self.assertNotEqual([drop for drop in history.largeStepFigures(self.database, 1, "upower")[1] if drop[0] == first], [])
+
+    def testRightAfterASwitchTheEarlierRunsLargeStepDropsStillCount(self):
+        # the other source's session is the newest, and no session of the saved source has come since
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        first = self.upowerStepDischarge(0)
+        self.addSession(history.DISCHARGE, 10000, None, source="hidpp")
+        self.assertNotEqual([drop for drop in history.largeStepFigures(self.database, 1)[1] if drop[0] == first], [])
+        self.assertNotEqual([drop for drop in history.largeStepFigures(self.database, 1, "upower")[1] if drop[0] == first], [])
+
+    def testARunWithNoWakeGivesNoLargeStepDrops(self):
+        self.addSession(history.DISCHARGE, 0, 900, source="hidpp")
+        self.addReadingRow(100, history.ORIGIN_WAKE)
+        session = self.upowerStepDischarge(1000)
+        self.assertNotEqual([drop for drop in history.largeStepFigures(self.database, 1)[1] if drop[0] == session], [])
+        self.assertEqual(history.largeStepFigures(self.database, 1, "upower")[1], [])
 
     def testADischargeHoldingTheOtherSourcesReadingsGivesNoWearDrop(self):
         # the session runs past the brief's 70 at 3000, since a whole step there needs a fall out of it inside the session

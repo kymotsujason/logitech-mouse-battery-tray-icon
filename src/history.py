@@ -2249,18 +2249,33 @@ def largeStepFigures(db, mouseId, source=None):
 
 
 def wearDischarges(db, mouseId, source, firstWake):
-    # the discharges the wear check reads, from the newest unbroken run by id of the source's sessions, and from that run's first wake, which its own source saved
-    other = db.execute("select max(id) from sessions where mouseId = ? and source is not null and source != ?", (mouseId, source)).fetchone()[0]
-    wearFrom = firstWake
-    if (other is not None):
-        start = db.execute("select startAt from sessions where mouseId = ? and id > ? order by id limit 1", (mouseId, other)).fetchone()
-        if (start is None):
-            return set()
-        found = db.execute("select at from readings where mouseId = ? and origin = ? and at >= ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE, start[0])).fetchone()
-        if (found is None):
-            return set()
-        wearFrom = found[0]
-    return {sessionId for (sessionId,) in db.execute("select id from sessions where mouseId = ? and kind = ? and (source = ? or source is null) and startAt >= ?", (mouseId, DISCHARGE, source, wearFrom))}
+    # the discharges the wear check reads, from the runs by id of the source's sessions that another source's session splits, each from its own run's first wake, which its own source saved
+    runs = []
+    current = None
+    switched = False
+    for sessionId, kind, startAt, sessionSource in db.execute("select id, kind, startAt, source from sessions where mouseId = ? order by id", (mouseId,)):
+        if (sessionSource is not None and sessionSource != source):
+            current = None
+            switched = True
+            continue
+        if (current is None):
+            # the first run reaches back to the history's start, so a mouse that never switched counts from its first wake as before
+            current = {"start": startAt if switched else None, "discharges": []}
+            runs.append(current)
+        if (kind == DISCHARGE):
+            current["discharges"].append((sessionId, startAt))
+    wear = set()
+    for run in runs:
+        if (not run["discharges"]):
+            continue
+        wearFrom = firstWake
+        if (run["start"] is not None):
+            found = db.execute("select at from readings where mouseId = ? and origin = ? and at >= ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE, run["start"])).fetchone()
+            if (found is None):
+                continue
+            wearFrom = found[0]
+        wear.update(sessionId for sessionId, startAt in run["discharges"] if startAt >= wearFrom)
+    return wear
 
 
 def dischargeRows(db, mouseId, sessionId, startAt, endAt, readingCount):
