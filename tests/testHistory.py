@@ -5176,14 +5176,20 @@ class SummaryTests(RecorderCase):
         self.assertEqual(self.recorder.summary(KEY)["open"], {"kind": history.DISCHARGE, "startAt": START, "startPercent": 80, "power": 0, "median": 30.0, "count": 3})
 
     def testNoQueryForASummaryOrALevelsReadScansATable(self):
-        self.addSession(history.DISCHARGE, 0)
+        # a UPower discharge before the woken large step one, so the wear check's run after the switch looks up its own first wake
+        self.addSession(history.DISCHARGE, -20000, -10000, source="upower")
+        self.largeSteps(self.awakeDischarge())
         statements = []
         self.database.set_trace_callback(statements.append)
-        self.recorder.summary(KEY)
+        summary = self.recorder.summary(KEY)
         for name in history.LEVEL_RANGES:
             self.recorder.levels(KEY, name)
         self.database.set_trace_callback(None)
         self.assertTrue(any("from steps" in sql for sql in statements))
+        # without these the wear queries could stop running and the test would still pass
+        self.assertEqual([(month["month"], month["drain"]) for month in summary["monthly"]], [("2027-01", 8.0)])
+        self.assertTrue(any("select id, kind, startAt, source from sessions" in sql for sql in statements))
+        self.assertTrue(any("and at >= " in sql and "order by at, seq limit 1" in sql for sql in statements))
         scans = [sql for sql in dict.fromkeys(statements) if any(row[3].startswith("SCAN") for row in self.database.execute("explain query plan " + sql))]
         self.assertEqual(scans, [])
 
