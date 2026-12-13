@@ -1704,6 +1704,7 @@ class Recorder(QObject):
         if (kind == EVENT_READING and other is not None and other.kept is not None and other.kept.arrived < arrived):
             other.kept = None
         self.applyOwnerFlag(entry)
+        self.queueOwnerFlag(entry)
 
     def handOver(self, entry, source):
         # the old owner's rows in memory go in under it first, the way forget writes them
@@ -1729,6 +1730,14 @@ class Recorder(QObject):
         entry.track.boundary = True
         self.sourceState(entry.key, source).kept = None
         self.applyOwnerFlag(entry)
+        self.queueOwnerFlag(entry)
+
+    def queueOwnerFlag(self, entry):
+        # a flag its source learned while the other one had the key was only remembered, so the database gets it now even when the row already names this source
+        state = self.sources.get(entry.key, {}).get(entry.source)
+        if (state is None or state.flag is UNSET or state.flag is None):
+            return
+        entry.pendingFlags["wakeSupport"] = state.flag
 
     def afterQuiet(self, entry):
         # once the owner goes quiet, the other source's kept reading takes the key when it's newer than the owner's newest reading, dated now

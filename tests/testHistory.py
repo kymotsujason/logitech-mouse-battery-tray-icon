@@ -1624,6 +1624,13 @@ class OwnerFlagTests(RecorderCase):
         self.assertEqual(self.flags(), ("hidpp", 0))
         self.assertTrue(self.recorder.entries[KEY].track.wakesUnseen)
 
+    def testAHidppOwnerThatRegainsItsSavedKeySavesTheFlagItLearnedMeanwhile(self):
+        self.seed("hidpp")
+        self.asleep(0, history.SOURCE_UPOWER)
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(10, 48)
+        self.assertEqual(self.flags(), ("hidpp", 1))
+
     def testAHandoverSavesTheOldOwnersPendingFlagFirst(self):
         self.upower(0, 50)
         with self.locked():
@@ -1801,6 +1808,15 @@ class StartupWaitTests(RecorderCase):
         self.assertIsNone(self.recorder.entries[KEY].source)
         self.at(61)
         self.assertEqual((self.uPowerRows(), self.source()), ([(61, 48)], "upower"))
+
+    def testAUPowerOwnerThatRegainsItsKeyAtTheWaitsEndSavesTheFlagItLearnedMeanwhile(self):
+        self.seed("upower")
+        self.recorder.setWakeSupport(KEY, False)
+        self.recorder.setWakeSupport(KEY, True, source=history.SOURCE_UPOWER)
+        self.upower(10, 48)
+        self.at(61)
+        with self.db() as db:
+            self.assertEqual(db.execute("select source, wakeSupport from mice").fetchone(), ("upower", 1))
 
     def testAHidppReadingInTheWaitDropsTheKeptReading(self):
         self.seed("hidpp")
