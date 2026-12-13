@@ -1440,7 +1440,7 @@ class Recorder(QObject):
         if (not self.available()):
             raise HistoryUnavailable()
         try:
-            summary = readSummary(self.store.db, self.entries.get(key), key, self.clock())
+            summary = readSummary(self.store.db, self.entries.get(key), key, self.clock(), self.store.sessionSource)
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 self.markCorrupt(error)
@@ -2066,7 +2066,7 @@ def emptyHistory(key):
     return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "chargeProfile": []}
 
 
-def readSummary(db, entry, key, now):
+def readSummary(db, entry, key, now, sessionSource=False):
     found = db.execute("select id, name, source, firstSeen, reportsItselfSince, wakeSupport from mice where key = ?", (key,)).fetchone()
     if (found is None):
         return emptyHistory(key)
@@ -2087,16 +2087,28 @@ def readSummary(db, entry, key, now):
     summary["wakesVisible"] = entry is None or not entry.track.wakesUnseen
     summary["open"] = openSummary(db, mouseId)
     # sessions are numbered in the order they were saved, which their dates lose once a reboot sets the clock back behind them, and the wear checks compare the first sessions with the newest
-    drops = db.execute("select session, fromPercent, minutesPerPercent from steps where mouseId = ? and kind = 0 and unbroken = 1 and fromPercent <= 80 and toPercent >= 20 order by session, at, seq", (mouseId,)).fetchall()
+    # the wear check compares sessions of the source reading the mouse now, so a switch can't set one source's pace against the other's, and a session saved with no source yet counts as that source
+    scope = ""
+    scopeArgs = ()
+    if (sessionSource):
+        scope = " and steps.session in (select id from sessions where mouseId = ? and (source = ? or source is null))"
+        scopeArgs = (mouseId, source)
+    drops = db.execute("select session, fromPercent, minutesPerPercent from steps where mouseId = ? and kind = 0 and unbroken = 1 and fromPercent <= 80 and toPercent >= 20" + scope + " order by session, at, seq", (mouseId,) + scopeArgs).fetchall()
     sizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0 order by at desc, seq desc limit ?", (mouseId, LARGE_STEP_COUNT))]
-    summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": len(sizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in sizes)}
-    rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80 order by steps.session, steps.at, steps.seq", (mouseId,)).fetchall()
+    largeSteps = len(sizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in sizes)
+    wearLargeSteps = largeSteps
+    if (sessionSource):
+        wearSizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0" + scope + " order by at desc, seq desc limit ?", (mouseId,) + scopeArgs + (LARGE_STEP_COUNT,))]
+        wearLargeSteps = len(wearSizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in wearSizes)
+    # the chart's estimates and the Health card's step size lines are about the mouse's own steps, whichever source saw them
+    summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": largeSteps}
+    rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80" + scope + " order by steps.session, steps.at, steps.seq", (mouseId,) + scopeArgs).fetchall()
     powers = []
     for power, sessionId, fromPercent, minutes in rises:
         if (power not in powers):
             powers.append(power)
     # each rise of a large step mouse is 5 points on its own, so one in a range is a charge's figure there, the same as its drops
-    sessionSteps = LARGE_SESSION_STEPS if summary["drain"]["largeSteps"] else SESSION_STEPS
+    sessionSteps = LARGE_SESSION_STEPS if wearLargeSteps else SESSION_STEPS
     summary["charge"] = [{"power": power, "buckets": bucketEntries([(sessionId, fromPercent, minutes) for rowPower, sessionId, fromPercent, minutes in rises if rowPower == power], chargeBucket, CHARGE_BUCKETS, sessionSteps)} for power in powers]
     if (summary["drain"]["largeSteps"]):
         summary["chargeProfile"] = chargeProfile(db, mouseId)
@@ -2106,11 +2118,13 @@ def readSummary(db, entry, key, now):
     summary["lastError"] = db.execute("select max(at) from readings where mouseId = ? and charging = ?", (mouseId, hidpp.CHARGING_ERROR)).fetchone()[0]
     summary["monthly"] = monthlySummary(db, mouseId)
     # a mouse that doesn't show its wakes can't tell idle time from use, so its readings give no drain figures, the same as its drops aren't measured
-    if (summary["drain"]["largeSteps"] and summary["wakeSupport"]):
-        estimates, stepDrops = largeStepFigures(db, mouseId)
-        addDischargeEstimates(summary["monthly"], estimates)
-        # each whole step is 5 points on its own, so one in a range is a session's figure there
-        summary["drain"]["buckets"] = bucketEntries(stepDrops, drainBucket, DRAIN_BUCKETS, LARGE_SESSION_STEPS)
+    if ((largeSteps or wearLargeSteps) and summary["wakeSupport"]):
+        estimates, stepDrops = largeStepFigures(db, mouseId, source if sessionSource else None)
+        if (largeSteps):
+            addDischargeEstimates(summary["monthly"], estimates)
+        if (wearLargeSteps):
+            # each whole step is 5 points on its own, so one in a range is a session's figure there
+            summary["drain"]["buckets"] = bucketEntries(stepDrops, drainBucket, DRAIN_BUCKETS, LARGE_SESSION_STEPS)
     sessions = db.execute("select " + ", ".join(SESSION_COLUMNS) + " from sessions where mouseId = ? and startAt >= ? order by startAt desc, id desc limit ?", (mouseId, int(now) - SESSION_DAYS * 24 * 60 * 60, SESSION_LIMIT)).fetchall()
     summary["sessions"] = [list(row) for row in reversed(sessions)]
     summary["recent"], summary["recentEstimated"] = recentSlots(db, mouseId, int(now), coarse=isCoarse(db, mouseId))
@@ -2197,12 +2211,13 @@ def dischargeUse(rows, startPercent):
     return seconds, points
 
 
-def largeStepFigures(db, mouseId):
+def largeStepFigures(db, mouseId, source=None):
     # a mouse that reports in large steps never gives a whole drop, so its minutes per point come from whole discharges, the time it was awake on battery over the points it used then, and its wear check from whole steps, the time awake between falling into a step and out of it
     # a UPower mouse shows its wakes only from the first one seen, and a discharge that began before then counted idle time as use
     firstWake = db.execute("select at from readings where mouseId = ? and origin = ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE)).fetchone()
     if (firstWake is None):
         return {}, []
+    wearSessions = None if source is None else wearDischarges(db, mouseId, source, firstWake[0])
     saved = savedTrack(db, mouseId)
     months = {}
     drops = []
@@ -2218,9 +2233,11 @@ def largeStepFigures(db, mouseId):
             continue
         readings = [row for row in rows if row[1] in READING_ORIGINS]
         awakeTotals, runs = stepRuns(rows, startAt)
+        # a clock set back can date the other source's readings among this discharge's, and a step entered from one source's level and left at the other's isn't the mouse's own
+        wear = wearSessions is None or (sessionId in wearSessions and all(sourceOf(row[1]) in (None, source) for row in rows))
         for run in runs:
             seconds = awakeTotals[run["end"]] - awakeTotals[run["start"]] if run["single"] else 0
-            if (seconds > 0):
+            if (seconds > 0 and wear):
                 drops.append((sessionId, run["percent"], seconds / 60 / COARSE_STEP))
         seconds, points = dischargeUse(rows, startPercent)
         if (points < ESTIMATE_POINTS or seconds <= 0):
@@ -2229,6 +2246,21 @@ def largeStepFigures(db, mouseId):
         totals[0] += seconds
         totals[1] += points
     return {month: seconds / 60 / points for month, (seconds, points) in months.items()}, drops
+
+
+def wearDischarges(db, mouseId, source, firstWake):
+    # the discharges the wear check reads, from the newest unbroken run by id of the source's sessions, and from that run's first wake, which its own source saved
+    other = db.execute("select max(id) from sessions where mouseId = ? and source is not null and source != ?", (mouseId, source)).fetchone()[0]
+    wearFrom = firstWake
+    if (other is not None):
+        start = db.execute("select startAt from sessions where mouseId = ? and id > ? order by id limit 1", (mouseId, other)).fetchone()
+        if (start is None):
+            return set()
+        found = db.execute("select at from readings where mouseId = ? and origin = ? and at >= ? order by at, seq limit 1", (mouseId, ORIGIN_WAKE, start[0])).fetchone()
+        if (found is None):
+            return set()
+        wearFrom = found[0]
+    return {sessionId for (sessionId,) in db.execute("select id from sessions where mouseId = ? and kind = ? and (source = ? or source is null) and startAt >= ?", (mouseId, DISCHARGE, source, wearFrom))}
 
 
 def dischargeRows(db, mouseId, sessionId, startAt, endAt, readingCount):

@@ -3899,9 +3899,9 @@ class SummaryTests(RecorderCase):
         with self.recorder.store.transaction():
             self.database.execute("insert into mice (id, key, name, source, firstSeen, wakeSupport) values (1, ?, 'PRO X3 SUPERSTRIKE', 'hidpp', ?, 1)", (KEY, START))
 
-    def addSession(self, kind, startAt, endAt=None, startPercent=80, endPercent=20, power=0, readingCount=0, slowCount=0, errorCount=0, inferred=0):
+    def addSession(self, kind, startAt, endAt=None, startPercent=80, endPercent=20, power=0, readingCount=0, slowCount=0, errorCount=0, inferred=0, source="hidpp"):
         with self.recorder.store.transaction():
-            cursor = self.database.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred) values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (kind, START + startAt, None if endAt is None else START + endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred))
+            cursor = self.database.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (kind, START + startAt, None if endAt is None else START + endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source))
         return cursor.lastrowid
 
     def addStep(self, session, kind, at, minutes, fromPercent, toPercent, unbroken=1, power=0):
@@ -4033,6 +4033,74 @@ class SummaryTests(RecorderCase):
         charge = self.recorder.summary(KEY)["charge"]
         # in the order the sessions were saved, whatever their dates
         self.assertEqual([(entry["power"], entry["buckets"][0]["sessions"]) for entry in charge], [(2, 1), (1, 1)])
+
+    def testTheWearCheckReadsOnlyTheSavedSourcesSessions(self):
+        self.discharges(5, lambda i: 10.0)
+        with self.recorder.store.transaction():
+            self.database.execute("update sessions set source = 'upower'")
+            self.database.execute("update mice set source = 'hidpp'")
+        summary = self.recorder.summary(KEY)
+        self.assertEqual(sum(entry.get("sessions", 0) for entry in summary["drain"]["buckets"]), 0)
+
+    def testASwitchBackCountsThatSourcesEarlierSessionsAgain(self):
+        self.discharges(5, lambda i: 10.0)
+        later = self.addSession(history.DISCHARGE, 10000, 10900, source="upower")
+        for j in range(3):
+            self.addStep(later, history.DISCHARGE, 10001 + j, 9.0, 75 - j, 74 - j)
+        summary = self.recorder.summary(KEY)
+        self.assertEqual(sum(entry.get("sessions", 0) for entry in summary["drain"]["buckets"]), 5)
+
+    def testAClockSetBackAfterASwitchLetsNoOtherSourceIn(self):
+        old = self.addSession(history.DISCHARGE, 50000, 50900, source="upower")
+        for j in range(3):
+            self.addStep(old, history.DISCHARGE, 50001 + j, 9.0, 75 - j, 74 - j)
+        self.discharges(1, lambda i: 10.0)
+        summary = self.recorder.summary(KEY)
+        self.assertEqual(sum(entry.get("sessions", 0) for entry in summary["drain"]["buckets"]), 1)
+
+    def testTheRisesBehindTheChargeFiguresComeFromTheSavedSource(self):
+        charge = self.addSession(history.CHARGE, 0, 900, 20, 80, source="upower")
+        for j in range(3):
+            self.addStep(charge, history.CHARGE, j + 1, 2.0, 30 + j, 31 + j)
+        self.assertEqual(self.recorder.summary(KEY)["charge"], [])
+
+    def testLargeStepDropsWaitForTheFirstWakeOfTheNewestRun(self):
+        # UPower, then HID++ with a wake, then UPower again whose discharge began before UPower's own first wake
+        self.addSession(history.DISCHARGE, 0, 900, source="upower")
+        self.addSession(history.DISCHARGE, 1000, 1900, source="hidpp")
+        self.addReadingRow(1500, history.ORIGIN_WAKE)
+        newest = self.addSession(history.DISCHARGE, 2000, 9000, 80, 20, source="upower")
+        self.addReadingRow(5000, history.ORIGIN_WAKE)
+        # a whole step at 75, settled half an hour after the start and fallen into and out of, which HID++'s wake lets in
+        self.addReadingRow(2001, history.ORIGIN_UPOWER, 80)
+        self.addReadingRow(4000, history.ORIGIN_UPOWER, 75)
+        self.addReadingRow(4600, history.ORIGIN_UPOWER, 70)
+        with self.recorder.store.transaction():
+            self.database.execute("update mice set source = 'upower'")
+        estimates, drops = history.largeStepFigures(self.database, 1)
+        self.assertNotEqual([drop for drop in drops if drop[0] == newest], [])
+        estimates, drops = history.largeStepFigures(self.database, 1, "upower")
+        self.assertEqual([drop for drop in drops if drop[0] == newest], [])
+
+    def testADischargeHoldingTheOtherSourcesReadingsGivesNoWearDrop(self):
+        # the session runs past the brief's 70 at 3000, since a whole step there needs a fall out of it inside the session
+        self.addSession(history.DISCHARGE, 0, 4200, 80, 60, readingCount=0)
+        self.addReadingRow(0, history.ORIGIN_WAKE)
+        self.addReadingRow(10, history.ORIGIN_EVENT, 80)
+        self.addReadingRow(1500, history.ORIGIN_UPOWER, 75)
+        self.addReadingRow(3000, history.ORIGIN_EVENT, 70)
+        # a fall out of 70 and one more, so 70 is a whole step entered from UPower's 75 when the sources aren't checked
+        self.addReadingRow(3600, history.ORIGIN_EVENT, 65)
+        self.addReadingRow(4200, history.ORIGIN_EVENT, 60)
+        self.assertNotEqual(history.largeStepFigures(self.database, 1)[1], [])
+        self.assertEqual(history.largeStepFigures(self.database, 1, "hidpp")[1], [])
+
+    def testTheChartsMonthlyEstimatesKeepTheUnscopedLargeSteps(self):
+        # twenty large steps saved under UPower and none under HID++ still mark the mouse as a large step mouse for the chart
+        session = self.addSession(history.DISCHARGE, 0, 900, source="upower")
+        for j in range(history.LARGE_STEP_COUNT):
+            self.addStep(session, history.DISCHARGE, j + 1, 10.0, 80, 75)
+        self.assertTrue(self.recorder.summary(KEY)["drain"]["largeSteps"])
 
     def largeSteps(self, session, at=1):
         for j in range(history.LARGE_STEP_COUNT):
