@@ -5295,6 +5295,10 @@ class MonthPeakTests(RecorderCase):
         self.assertIn((90, True), slots)
         self.assertLessEqual(max(value for value, charged in slots), 90)
 
+    def testAChargeJustBeforeTheMonthLeavesItsFirstBarsAtItsReportedLevel(self):
+        slots = self.coarseChargeAcrossAGap(30000, 120000, 30 * 24 * 60 * 60 + 30001)
+        self.assertEqual(slots[:2], [(90, False), (90, False)])
+
     def testTheHalfDaysBeforeACoarseChargeNeverRiseAboveItsReportedLevel(self):
         slots = self.coarseChargeAcrossAGap(600000, 603600, 604000)
         self.assertEqual(slots[-1], (90, True))

@@ -3067,7 +3067,8 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         sourceColumn = "coalesce(source, " + SESSION_START_SOURCE + ")" if sessionSource else SESSION_START_SOURCE
         # the session after a charge starts at the reading that ended it or at the charge's own end, and a charge that ended before the window still counts when that start is inside it
         nextStart = "(select later.startAt from sessions later where later.mouseId = sessions.mouseId and later.startAt >= sessions.endAt and later.id > sessions.id order by later.startAt, later.id limit 1)"
-        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", " + nextStart + ", readingCount from sessions where mouseId = ? and kind = 1 and (coalesce(endAt, ?) >= ? or " + nextStart + " >= ?) order by startAt, id", (now, mouseId, now, start, start)).fetchall()
+        # a charge in the smoothing lookback gives the rows there the level it reported, so the slots after it are drawn from that level
+        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", " + nextStart + ", readingCount from sessions where mouseId = ? and kind = 1 and (coalesce(endAt, ?) >= ? or " + nextStart + " >= ?) order by startAt, id", (now, mouseId, now, first, first)).fetchall()
     else:
         charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
@@ -3095,8 +3096,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
             elif (origin in READING_ORIGINS):
                 value = rowValue(percent, levelName, millivolts)
                 counted = False
-                # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
-                if (peaks and value is not None and at >= slotStart):
+                if (peaks and value is not None):
                     # the charges are in time order too, so one the readings have passed stays behind
                     while (chargeIndex < len(charges) and chargeReach(charges[chargeIndex]) < at):
                         chargeIndex += 1
@@ -3111,7 +3111,8 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                     lastRead = level
                     if (arrival is None and at >= slotStart):
                         arrival = level
-                if (counted and (chargedPeak is None or rowValue(*level) > rowValue(*chargedPeak))):
+                # a month slot's peak is its own readings inside a charge, so a lookback row and a reading from before the charge started can't be named as its result
+                if (counted and at >= slotStart and (chargedPeak is None or rowValue(*level) > rowValue(*chargedPeak))):
                     chargedPeak = level
                 previousAt = at
             index += 1
