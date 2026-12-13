@@ -2402,17 +2402,7 @@ class Recorder(QObject):
 
     def trimUnsaved(self, entry):
         rows = entry.unsavedRows
-        previous = None
-        for index, row in enumerate(rows):
-            if (row.origin == ORIGIN_GAP):
-                previous = None
-            elif (row.origin not in MARKER_ORIGINS):
-                # a reading that repeats the one before it right after a wake, with another marker after it, adds only to the count, since the wake starts the time awake and the reading after it follows a boundary either way, while a charging one counts towards its charge's share of slow reports
-                if (previous is not None and not differs(row, previous) and rows[index - 1].origin == ORIGIN_WAKE and row.charging not in CHARGING_CODES and index + 1 < len(rows) and rows[index + 1].origin in MARKER_ORIGINS):
-                    del rows[index]
-                    return
-                previous = row
-        # nothing repeats, so the rest of the outage is saved as a gap, which counts none of it as awake
+        # the rest of the outage is saved as a gap, which counts none of it as awake, since even a reading that repeats the one before it can hold a charging error or end an unseen sleep
         rows.pop()
         if (rows[-1].origin != ORIGIN_GAP):
             rows[-1] = Row(rows[-1].at, ORIGIN_GAP, arrived=rows[-1].arrived, elapsed=rows[-1].elapsed, wakeFlag=rows[-1].wakeFlag)

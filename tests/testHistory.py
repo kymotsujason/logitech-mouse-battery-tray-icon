@@ -3560,7 +3560,7 @@ class RecorderTests(RecorderCase):
         self.assertEqual(entry.unsavedRows[-1].at, START + (history.UNSAVED_ROWS - 1) * 20)
         self.assertIn("sent more changes than memory keeps", self.errors.getvalue())
 
-    def testAFullQueueDropsAReadingThatRepeatsBetweenMarkersFirst(self):
+    def testAFullQueueKeepsARepeatBetweenMarkersAndEndsInAGap(self):
         with self.failOpening():
             self.event(0, 50)
             self.marker(10, history.ORIGIN_ASLEEP)
@@ -3573,8 +3573,20 @@ class RecorderTests(RecorderCase):
             self.assertEqual(len(entry.unsavedRows), history.UNSAVED_ROWS)
             self.event(40 + (history.UNSAVED_ROWS - 5) * 20, 49 - (history.UNSAVED_ROWS - 5) % 2)
         self.assertEqual(len(entry.unsavedRows), history.UNSAVED_ROWS)
-        self.assertEqual([(row.at - START, row.origin) for row in entry.unsavedRows[:4]], [(0, history.ORIGIN_EVENT), (10, history.ORIGIN_ASLEEP), (20, history.ORIGIN_WAKE), (30, history.ORIGIN_ASLEEP)])
-        self.assertNotEqual(entry.unsavedRows[-1].origin, history.ORIGIN_GAP)
+        self.assertEqual([(row.at - START, row.origin) for row in entry.unsavedRows[:5]], [(0, history.ORIGIN_EVENT), (10, history.ORIGIN_ASLEEP), (20, history.ORIGIN_WAKE), (20, history.ORIGIN_EVENT), (30, history.ORIGIN_ASLEEP)])
+        self.assertEqual(entry.unsavedRows[-1].origin, history.ORIGIN_GAP)
+        self.assertIn("sent more changes than memory keeps", self.errors.getvalue())
+
+    def testAFullQueueKeepsARepeatedChargingErrorAfterAWake(self):
+        with self.failOpening():
+            self.event(0, 50, hidpp.CHARGING_ERROR, 1)
+            self.marker(86400, history.ORIGIN_WAKE)
+            self.event(86400, 50, hidpp.CHARGING_ERROR, 1)
+            self.asleep(86500)
+            for i in range(history.UNSAVED_ROWS - 3):
+                self.event(86600 + i * 20, 49 - i % 2)
+        self.at(650000)
+        self.assertEqual(self.recorder.summary(KEY)["lastError"], START + 86400)
 
     def testAFullQueueKeepsARepeatAfterASleep(self):
         with self.failOpening():
