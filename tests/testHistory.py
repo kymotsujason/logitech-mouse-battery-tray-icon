@@ -3544,6 +3544,34 @@ class RecorderTests(RecorderCase):
         self.assertEqual([(row.at - START, row.origin) for row in entry.unsavedRows[:4]], [(0, history.ORIGIN_EVENT), (10, history.ORIGIN_ASLEEP), (20, history.ORIGIN_WAKE), (30, history.ORIGIN_ASLEEP)])
         self.assertNotEqual(entry.unsavedRows[-1].origin, history.ORIGIN_GAP)
 
+    def testAFullQueueKeepsARepeatAfterASleep(self):
+        with self.failOpening():
+            self.event(0, 50)
+            self.asleep(10)
+            self.event(20, 50)
+            self.asleep(30)
+            for i in range(history.UNSAVED_ROWS - 3):
+                self.event(40 + i * 20, 49 - i % 2)
+        entry = self.recorder.entries[KEY]
+        self.assertEqual(len(entry.unsavedRows), history.UNSAVED_ROWS)
+        # the repeat starts the time awake after the sleep, so the rest of the outage goes in as a gap instead
+        self.assertEqual([(row.at - START, row.origin) for row in entry.unsavedRows[:4]], [(0, history.ORIGIN_EVENT), (10, history.ORIGIN_ASLEEP), (20, history.ORIGIN_EVENT), (30, history.ORIGIN_ASLEEP)])
+        self.assertEqual(entry.unsavedRows[-1].origin, history.ORIGIN_GAP)
+
+    def testAFullQueueKeepsAChargingRepeatAfterAWake(self):
+        with self.failOpening():
+            self.event(0, 50, 1, 1)
+            self.marker(10, history.ORIGIN_WAKE)
+            self.event(10, 50, 1, 1)
+            self.asleep(30)
+            for i in range(history.UNSAVED_ROWS - 3):
+                self.event(40 + i * 20, 49 - i % 2)
+        entry = self.recorder.entries[KEY]
+        self.assertEqual(len(entry.unsavedRows), history.UNSAVED_ROWS)
+        # the charging repeat counts towards its charge's share of slow reports
+        self.assertEqual([(row.at - START, row.origin) for row in entry.unsavedRows[:4]], [(0, history.ORIGIN_EVENT), (10, history.ORIGIN_WAKE), (10, history.ORIGIN_EVENT), (30, history.ORIGIN_ASLEEP)])
+        self.assertEqual(entry.unsavedRows[-1].origin, history.ORIGIN_GAP)
+
     def testARecorderWithNoHistoryQueuesNothing(self):
         self.recorder.stop()
         self.recorder = history.Recorder(None, self.clock, timers=False, monotonic=self.clock.monotonic)

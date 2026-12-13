@@ -2403,8 +2403,8 @@ class Recorder(QObject):
             if (row.origin == ORIGIN_GAP):
                 previous = None
             elif (row.origin not in MARKER_ORIGINS):
-                # a reading that repeats the one before it across a sleep or a wake, with another marker after it, adds only to the count, since the reading after it follows a boundary either way
-                if (previous is not None and not differs(row, previous) and index + 1 < len(rows) and rows[index + 1].origin in MARKER_ORIGINS):
+                # a reading that repeats the one before it right after a wake, with another marker after it, adds only to the count, since the wake starts the time awake and the reading after it follows a boundary either way, while a charging one counts towards its charge's share of slow reports
+                if (previous is not None and not differs(row, previous) and rows[index - 1].origin == ORIGIN_WAKE and row.charging not in CHARGING_CODES and index + 1 < len(rows) and rows[index + 1].origin in MARKER_ORIGINS):
                     del rows[index]
                     return
                 previous = row
