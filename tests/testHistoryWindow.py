@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import tempfile
@@ -9,7 +10,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt6 import sip
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, pyqtSignal
-from PyQt6.QtDBus import QDBusPendingCall, QDBusVariant
+from PyQt6.QtDBus import QDBusMessage, QDBusPendingCall, QDBusVariant
 from PyQt6.QtGui import QColor, QFocusEvent, QIcon, QImage, QImageReader, QPalette, QRegion, QWheelEvent, QWindow
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
@@ -706,6 +707,49 @@ class WindowTests(WindowCase):
         self.watcher.levelAnswers[("02bc524c", "day")] = (day, None)
         window.pickRange("day")
         self.assertEqual(window.levelChart.summary(), charts.RANGE_EMPTY["day"])
+
+    def decodedReplies(self, readAt, gapAt):
+        # a recorder's own replies, through the service client's decoders the way a D-Bus reply reaches the window
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        now = [int(NOW) + readAt]
+        recorder = history.Recorder(folder, lambda: now[0], timers=False, monotonic=lambda: float(now[0]))
+        self.addCleanup(recorder.stop)
+        recorder.addReading("02bc524c", hidpp.BatteryReading(62, 0), history.ORIGIN_READ, name="PRO X3 SUPERSTRIKE", at=now[0])
+        now[0] = int(NOW) + gapAt
+        recorder.tick()
+        recorder.addMarker("02bc524c", history.ORIGIN_GAP, at=now[0])
+        now[0] = int(NOW)
+
+        def replyOf(payload):
+            return QDBusMessage.createMethodCall("a.b", "/a", "a.b", "c").createReply([json.dumps(payload, sort_keys=True)])
+        summary = serviceClient.historyFrom(replyOf(recorder.summary("02bc524c")), "02bc524c")
+        month = serviceClient.levelsFrom(replyOf(recorder.levels("02bc524c", "month")), "02bc524c", "month")
+        return summary, month
+
+    def chartSummaries(self, summary, month):
+        self.watcher.answers["02bc524c"] = (summary, None)
+        self.watcher.levelAnswers[("02bc524c", "month")] = (month, None)
+        window = self.opened(entry())
+        week = window.levelChart.summary()
+        window.pickRange("month")
+        return week, window.levelChart.summary()
+
+    def testTheServicesReadingsFlagsReachTheChartForARangeEndingInAGap(self):
+        summary, month = self.decodedReplies(-600, -590)
+        self.assertEqual((summary["recentReadings"], month["readings"]), (True, True))
+        self.assertEqual(self.chartSummaries(summary, month), (charts.RANGE_UNKNOWN["week"], charts.RANGE_UNKNOWN["month"]))
+
+    def testTheServicesReadingsFlagsReachTheChartForAnEmptyRange(self):
+        summary, month = self.decodedReplies(-40 * 24 * 60 * 60, -40 * 24 * 60 * 60 + 10)
+        self.assertEqual((summary["recentReadings"], month["readings"]), (False, False))
+        self.assertEqual(self.chartSummaries(summary, month), (charts.RANGE_EMPTY["week"], charts.RANGE_EMPTY["month"]))
+
+    def testAnOlderServicesRepliesWithoutTheFlagsSayTheRangeIsEmpty(self):
+        summary, month = self.decodedReplies(-600, -590)
+        del summary["recentReadings"]
+        del month["readings"]
+        self.assertEqual(self.chartSummaries(summary, month), (charts.RANGE_EMPTY["week"], charts.RANGE_EMPTY["month"]))
 
     def testARangeErrorThatLandsWhileClosedLeavesTheNextOpenItsTry(self):
         window = self.opened(entry())

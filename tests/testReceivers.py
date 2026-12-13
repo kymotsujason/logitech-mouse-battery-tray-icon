@@ -2193,6 +2193,44 @@ class ReceiverHistoryTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(os.path.join(self.folder, history.FILE_NAME))) as db:
             return db.execute("select wakeSupport from mice where key = ?", (self.mouse().key,)).fetchone()[0]
 
+    def savedSource(self):
+        with contextlib.closing(sqlite3.connect(os.path.join(self.folder, history.FILE_NAME))) as db:
+            return db.execute("select source from mice where key = ?", (self.mouse().key,)).fetchone()[0]
+
+    def readError(self):
+        queuedAt = time.monotonic()
+        self.mice.applyOutcome(self.mouse(), hidpp.ERROR, None, queuedAt, arrived=queuedAt)
+
+    def keptUPowerReading(self):
+        self.start()
+        # the startup wait would keep UPower from taking the key, which isn't what this is about
+        self.recorder.waitSettled = True
+        self.recorder.addReading(self.mouse().key, hidpp.BatteryReading(45, 0), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER)
+        retryLater = mock.patch.object(self.mice, "retryLater")
+        retryLater.start()
+        self.addCleanup(retryLater.stop)
+
+    def testReadErrorsHandTheKeyToUPowerOnlyOnceTheirRetriesRunOut(self):
+        self.keptUPowerReading()
+        for attempt in range(receivers.ERROR_RETRY_LIMIT):
+            self.readError()
+            self.assertEqual((self.mouse().errorRetries, self.savedSource()), (attempt + 1, "hidpp"))
+        self.readError()
+        self.assertEqual(self.savedSource(), "upower")
+        self.assertEqual(self.origins()[-2:], [history.ORIGIN_GAP, history.ORIGIN_UPOWER])
+
+    def testAReadThatAnswersBeforeTheRetriesRunOutKeepsTheKey(self):
+        self.keptUPowerReading()
+        for attempt in range(receivers.ERROR_RETRY_LIMIT - 1):
+            self.readError()
+        queuedAt = time.monotonic()
+        self.mice.applyOutcome(self.mouse(), hidpp.ANSWER, hidpp.BatteryReading(60, 0), queuedAt, arrived=queuedAt)
+        self.assertEqual(self.mouse().errorRetries, 0)
+        for attempt in range(receivers.ERROR_RETRY_LIMIT):
+            self.readError()
+        self.assertEqual(self.savedSource(), "hidpp")
+        self.assertNotIn(history.ORIGIN_UPOWER, self.origins())
+
     def identifyAgainWith(self, receiver, lookupReplies):
         answer = mouseHandler(features=WIRELESS_FEATURES)
 

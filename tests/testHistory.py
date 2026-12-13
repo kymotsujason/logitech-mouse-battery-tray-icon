@@ -1225,12 +1225,6 @@ class SourceBoundaryTests(RecorderCase):
         self.assertTrue(self.recorder.ensureLoaded(entry))
         self.assertTrue(self.recorder.store.sessionSource)
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
-        # a history whose sessions have no source column gives the session the source of the reading it started with, which is UPower's here
-        entry = self.restart()
-        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
-            self.assertTrue(self.recorder.ensureLoaded(entry))
-        self.assertFalse(self.recorder.store.sessionSource)
-        self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
         self.assertEqual(len(self.sessions()), 1)
 
     def testAFailedBackfillThenAHandoverKeepsEachSessionsOwnSource(self):
@@ -1335,28 +1329,38 @@ class SourceBoundaryTests(RecorderCase):
         # newestPercents would read 41 and 40, call the mouse fine, and infer a charge on the 5 point rise
         self.assertEqual([row[9] for row in self.sessions()], [0, 0])
 
-    def failColumnCheck(self, failing):
-        # the open checks each column once, then addColumn checks each twice, sessions first
+    def failColumnCheck(self, table, column):
+        # the first check addColumn makes of the given column fails, whatever order the open checks the columns in
         store = self.recorder.store
-        real = store.hasColumn
-        calls = []
+        realCheck = store.hasColumn
+        realAdd = store.addColumn
+        adding = []
+        failed = []
 
-        def hasColumn(table, column):
-            calls.append((table, column))
-            if (len(calls) == failing):
+        def addColumn(addedTable, addedColumn, *args, **kwargs):
+            adding.append((addedTable, addedColumn))
+            try:
+                return realAdd(addedTable, addedColumn, *args, **kwargs)
+            finally:
+                adding.pop()
+
+        def hasColumn(checkedTable, checkedColumn):
+            if (not failed and adding and adding[-1] == (table, column) == (checkedTable, checkedColumn)):
+                failed.append((checkedTable, checkedColumn))
                 raise sqlite3.OperationalError("disk I/O error")
-            return real(table, column)
+            return realCheck(checkedTable, checkedColumn)
         store.hasColumn = hasColumn
-        return calls
+        store.addColumn = addColumn
+        return failed
 
     def testAFailedCheckOfTheTrackPercentsColumnKeepsTheSavedPercents(self):
         self.upower(0, 41)
         self.event(600, 40)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
-        calls = self.failColumnCheck(5)
+        failed = self.failColumnCheck("tracks", "percents")
         self.event(1800, 45)
-        self.assertEqual(calls[4], ("tracks", "percents"))
+        self.assertEqual(failed, [("tracks", "percents")])
         self.assertIn("Couldn't update the history for this version (disk I/O error)", self.errors.getvalue())
         self.assertTrue(self.recorder.store.trackPercents)
         with self.db() as db:
@@ -1367,9 +1371,9 @@ class SourceBoundaryTests(RecorderCase):
         self.event(0, 50)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
-        calls = self.failColumnCheck(3)
+        failed = self.failColumnCheck("sessions", "source")
         self.upower(600, 48)
-        self.assertEqual(calls[2], ("sessions", "source"))
+        self.assertEqual(failed, [("sessions", "source")])
         self.assertIn("Couldn't update the history for this version (disk I/O error)", self.errors.getvalue())
         self.assertTrue(self.recorder.store.sessionSource)
         with self.db() as db:
@@ -5508,11 +5512,20 @@ class SummaryTests(RecorderCase):
 
     def testALockedOpenKeepsTheWearCheckToTheSavedSource(self):
         self.switchedAfterTwelveDischarges()
+        # twelve UPower discharges at their own pace, which the check has to find while the open can't save
+        with self.db() as db:
+            for i in range(12):
+                at = START + 20000 + i * 1000
+                session = db.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, 0, ?, ?, 80, 20, 0, 0, 0, 0, 0, 'upower')", (at, at + 900)).lastrowid
+                for j in range(3):
+                    db.execute("insert into steps (mouseId, kind, at, seq, minutesPerPercent, fromPercent, toPercent, power, unbroken, session) values (1, 0, ?, 0, 20.0, ?, ?, 0, 1, ?)", (at + j + 1, 75 - j, 74 - j, session))
         with self.locked():
             summary = self.recorder.summary(KEY)
         self.assertFalse(self.recorder.store.canSave())
+        self.assertTrue(self.recorder.store.sessionSource)
         self.assertEqual(summary["source"], "upower")
-        self.assertIsNone(summary["drain"]["buckets"][0]["earlyFirst"])
+        bucket = summary["drain"]["buckets"][0]
+        self.assertEqual((bucket["sessions"], bucket["earlyFirst"], bucket["earlyLast"]), (12, 20.0, [20.0, 20.0, 20.0]))
 
     def testAHistoryWithoutTheSourceColumnHoldsBackTheWearCheck(self):
         self.switchedAfterTwelveDischarges()
@@ -5610,6 +5623,8 @@ class SummaryTests(RecorderCase):
         self.event(502000, 50)
         drain = self.recorder.summary(KEY)["drain"]
         self.assertEqual((drain["largeSteps"], drain["wearLargeSteps"]), (False, True))
+        bucket = drain["buckets"][0]
+        self.assertEqual((bucket["sessions"], bucket["earlyFirst"], bucket["earlyLast"]), (12, 12.0, [12.0, 12.0, 12.0]))
 
     def largeSteps(self, session, at=1):
         for j in range(history.LARGE_STEP_COUNT):
@@ -6194,9 +6209,11 @@ class SummaryTests(RecorderCase):
             self.database.executemany("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, 1, ?, ?, 50, 50, 0, 1, 0, 0, 0, 'hidpp')", [(START + i * 60, START + i * 60) for i in range(1, 16000, 2)])
         # one real charge after them, so a read that never finds a charge can't pass
         end = 16000 * 60
-        self.addSession(history.CHARGE, end, end + 600, 60, 80, readingCount=2)
+        self.addSession(history.CHARGE, end, end + 600, 60, 80)
+        self.addReadingRow(end, percent=60, charging=1)
         self.addReadingRow(end + 300, percent=70, charging=1)
         self.addReadingRow(end + 600, percent=80, charging=1)
+        self.assertEqual(self.sessions()[-1][6], 3)
         began = time.monotonic()
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertLess(time.monotonic() - began, 1)

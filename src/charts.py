@@ -12,7 +12,7 @@ import mice
 
 RANGE_TITLES = {"day": "Battery Level, Last 24 Hours", "week": "Battery Level, Last 7 Days", "month": "Battery Level, Last 30 Days", "halfYear": "Battery Level, Last 6 Months", "year": "Battery Level, Last Year", "all": "Battery Level, All Time"}
 RANGE_EMPTY = {"day": "No readings in the last 24 hours", "week": "No readings in the last 7 days", "month": "No readings in the last 30 days", "halfYear": "No readings in the last 6 months", "year": "No readings in the last year", "all": "No readings yet"}
-# a bar is the level at its slot's end, so a range whose readings each end in a gap has readings but no bar
+# a bar is the level at its slot's end, or on the month range the peak of a charge in its slot, so a range whose readings each end in a gap with no charge to peak has readings but no bar
 RANGE_UNKNOWN = {"day": "No level known in the last 24 hours, since the readings end in a gap", "week": "No level known in the last 7 days, since the readings end in a gap", "month": "No level known in the last 30 days, since the readings end in a gap", "halfYear": "No level known in the last 6 months, since the readings end in a gap", "year": "No level known in the last year, since the readings end in a gap", "all": "No level known yet, since the readings end in a gap"}
 # the same slot lengths as history.LEVEL_RANGES, where None is a calendar month
 RANGE_SECONDS = {"day": 30 * 60, "week": 2 * 60 * 60, "month": 12 * 60 * 60, "halfYear": 7 * 24 * 60 * 60, "year": 7 * 24 * 60 * 60, "all": None}
