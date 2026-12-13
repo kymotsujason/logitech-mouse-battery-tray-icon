@@ -2010,6 +2010,9 @@ class Recorder(QObject):
             for entry in list(self.entries.values()):
                 if (self.waitsToSave(entry) and self.store.canSave() and (entry.retryAt is None or now >= entry.retryAt)):
                     self.retrySave(entry, now)
+                    # a mouse that left while its rows waited goes once they're saved, unless a source has it again
+                    if (entry.persist and entry.key not in self.sources and not self.waitsToSave(entry)):
+                        del self.entries[entry.key]
         if (self.watching() and now >= self.store.beatAt + HEARTBEAT_SECONDS):
             self.store.beat()
         self.schedule()

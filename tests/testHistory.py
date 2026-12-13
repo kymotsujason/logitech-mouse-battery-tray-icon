@@ -3683,6 +3683,18 @@ class RecorderTests(RecorderCase):
         self.recorder.forget(KEY)
         self.at(700)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (20, history.ORIGIN_EVENT, 49), (40, history.ORIGIN_EVENT, 50), (80, history.ORIGIN_GAP, None)])
+        self.assertNotIn(KEY, self.recorder.entries)
+        self.assertFalse(self.recorder.watching())
+
+    def testAMouseBackBeforeItsQueueSavesStays(self):
+        self.queueChanges(3)
+        with self.failOpening():
+            self.marker(80, history.ORIGIN_GAP)
+            self.recorder.forget(KEY)
+            self.event(90, 50)
+        self.at(700)
+        self.assertIn(KEY, self.recorder.entries)
+        self.assertEqual(self.rows()[-1][:3], (90, history.ORIGIN_EVENT, 50))
 
     def testAStopSavesTheQueueOnceTheHistoryTakesSavesAgain(self):
         self.upower(0, 50)
