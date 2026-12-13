@@ -2534,6 +2534,14 @@ class ClockFrameTests(RecorderCase):
     def readingRows(self):
         return [row[:3] for row in self.rows() if row[1] in history.READING_ORIGINS]
 
+    def testAFailedStepStillSavesTheNextReadingAtTheSameLevel(self):
+        self.event(0, 50)
+        self.failedStep(-3600)
+        self.event(-3000, 50)
+        self.at(-600)
+        self.assertIn((-3000, history.ORIGIN_EVENT, 50), self.readingRows())
+        self.assertTrue(self.recorder.watching())
+
     def testRowsTheHistoryCouldntTakeFollowTheClock(self):
         self.event(0, 50)
         with self.locked():

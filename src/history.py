@@ -1916,8 +1916,9 @@ class Recorder(QObject):
         except sqlite3.Error as error:
             entry.track.shift(since, moved)
             self.writeFailed(entry, error)
-            # the rows kept their dates, so the track is loaded from them again
+            # the rows kept their dates, so the track is loaded from them again, and the next reading loads it even at the same level
             self.unload(entry)
+            entry.track.boundary = True
             return
         entry.track.shift(since, moved)
         if (entry.pendingFlags.get("reportsItselfSince") is not None and entry.pendingFlags["reportsItselfSince"] >= since):
