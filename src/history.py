@@ -375,10 +375,22 @@ class Store:
     def expireWaits(self):
         # a stop or a handover drops the rows it can't save, so it tries the open and the catch up at once, while a reopen after corruption still runs the full check
         if (self.neverOpens()):
-            return
+            return None
+        waits = (self.db is None, self.lastAttempt, self.catchUpAt)
         self.lastAttempt = None
         if (self.catchUpAt is not None):
             self.catchUpAt = self.monotonic() - OPEN_RETRY_SECONDS
+        return waits
+
+    def keepWaits(self, waits):
+        # a forced try that failed keeps the deadline set before it, so another mouse's rows aren't put off a full wait
+        if (waits is None or self.neverOpens()):
+            return
+        wasClosed, lastAttempt, catchUpAt = waits
+        if (wasClosed and self.db is None and lastAttempt is not None):
+            self.lastAttempt = lastAttempt
+        elif (not wasClosed and self.db is not None and not self.caughtUp):
+            self.catchUpAt = catchUpAt
 
     def ensureOpen(self):
         if (self.db is not None):
@@ -1752,10 +1764,12 @@ class Recorder(QObject):
         self.flushHeld(entry)
         # the old owner's rows and wake flag the database didn't take are tried once more while it still owns the key, since a retry after the gap would save them as the new owner's
         if (entry.unsavedRows or "wakeSupport" in entry.pendingFlags):
-            if (self.store is not None):
-                self.store.expireWaits()
+            waits = None if self.store is None else self.store.expireWaits()
             if (self.ensureLoaded(entry, force=True)):
                 self.saveFlags(entry)
+            if (waits is not None):
+                self.store.keepWaits(waits)
+                self.schedule()
         # the level a reload carries is already saved, and a reopen inside that load carries it again, so it's never saved under the old owner
         entry.carried = None
         # rows still unsaved can't go in after the new owner's rows without breaking their order, so they're dropped

@@ -3897,6 +3897,33 @@ class RecorderTests(RecorderCase):
         self.assertEqual(self.uPowerReadings(), [50, 51, 52])
         self.assertNotIn(" lost ", self.errors.getvalue())
 
+    def testAFailedOpenAtAHandoverKeepsAnotherMousesRetry(self):
+        with self.failOpening():
+            self.event(0, 80, key=OTHER)
+            self.upower(65, 50)
+            retry = self.recorder.store.retryAt()
+            self.event(590, 51)
+            self.assertEqual(self.recorder.store.retryAt(), retry)
+        self.at(retry)
+        self.assertTrue(self.recorder.store.canSave())
+        self.assertEqual(self.recorder.entries[OTHER].unsavedRows, [])
+
+    def testAFailedCatchUpAtAHandoverKeepsAnotherMousesRetry(self):
+        self.assertTrue(self.recorder.available())
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        with self.locked():
+            self.assertTrue(self.recorder.available())
+            self.assertFalse(self.recorder.store.canSave())
+            self.event(0, 80, key=OTHER)
+            self.upower(65, 50)
+            retry = self.recorder.store.retryAt()
+            self.event(590, 51)
+            self.assertEqual(self.recorder.store.retryAt(), retry)
+        self.at(retry)
+        self.assertTrue(self.recorder.store.canSave())
+        self.assertEqual(self.recorder.entries[OTHER].unsavedRows, [])
+
     def testAStopAfterCorruptionReopensWithTheFullCheck(self):
         self.event(0, 50)
         self.failQuery(corruption(), "insert into readings")
