@@ -4741,6 +4741,13 @@ class MonthPeakTests(RecorderCase):
         self.event(600, 100, hidpp.CHARGING_FULL, 2)
         self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [100, None, None, True])
 
+    def testAChargeEndedBeforeTheMonthStillPeaksWithItsFullReportInside(self):
+        self.event(0, 90, hidpp.CHARGING_CHARGING, 2)
+        self.event(600, 100, hidpp.CHARGING_FULL, 2)
+        self.event(3600, 93)
+        self.at(30 * 24 * 60 * 60 + 1)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][0][1:], [100, None, None, True])
+
     def testAChargeEndedByADischargeReportKeepsItsOwnPeak(self):
         self.event(0, 80, hidpp.CHARGING_CHARGING, 2)
         self.event(600, 85, hidpp.CHARGING_CHARGING, 2)

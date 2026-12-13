@@ -2919,8 +2919,9 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         rows = db.execute("select at, origin, percent, level, millivolts, charging from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
     if (peaks):
         sourceColumn = "coalesce(source, " + SESSION_START_SOURCE + ")" if sessionSource else SESSION_START_SOURCE
-        # the session after a charge starts at the reading that ended it
-        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", (select later.startAt from sessions later where later.mouseId = sessions.mouseId and later.startAt >= sessions.endAt and later.id > sessions.id order by later.startAt, later.id limit 1) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ? order by startAt, id", (now, mouseId, now, start)).fetchall()
+        # the session after a charge starts at the reading that ended it or at the charge's own end, and a charge that ended before the window still counts when that start is inside it
+        nextStart = "(select later.startAt from sessions later where later.mouseId = sessions.mouseId and later.startAt >= sessions.endAt and later.id > sessions.id order by later.startAt, later.id limit 1)"
+        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", " + nextStart + " from sessions where mouseId = ? and kind = 1 and (coalesce(endAt, ?) >= ? or " + nextStart + " >= ?) order by startAt, id", (now, mouseId, now, start, start)).fetchall()
     else:
         charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
