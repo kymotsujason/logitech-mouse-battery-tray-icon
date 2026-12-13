@@ -1,3 +1,4 @@
+import os
 import sys
 
 from gi.repository import Gio, GLib
@@ -44,7 +45,7 @@ state = {"percent": readPercent(), "present": True, "failNext": None, "hanging":
 
 
 def properties():
-    return {"Type": GLib.Variant("u", 5), "Vendor": GLib.Variant("s", "Logitech"), "Model": GLib.Variant("s", "MX Master 3"), "Serial": GLib.Variant("s", "12-ab-34-cd"), "Percentage": GLib.Variant("d", state["percent"]), "State": GLib.Variant("u", 2), "BatteryLevel": GLib.Variant("u", 1)}
+    return {"Type": GLib.Variant("u", 5), "Vendor": GLib.Variant("s", "Logitech"), "Model": GLib.Variant("s", "MX Master 3"), "Serial": GLib.Variant("s", os.environ.get("FAKE_UPOWER_SERIAL", "12-ab-34-cd")), "Percentage": GLib.Variant("d", state["percent"]), "State": GLib.Variant("u", int(os.environ.get("FAKE_UPOWER_STATE", "2"))), "BatteryLevel": GLib.Variant("u", 1)}
 
 
 def onCall(conn, sender, path, interface, method, params, invocation):

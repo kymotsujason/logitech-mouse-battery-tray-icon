@@ -33,6 +33,8 @@ from tests.fakes.privateBus import PrivateBus, requireTools
 app = QApplication.instance() or QApplication([])
 RECEIVER = "/dev/hidraw18"
 OTHER_REPORT = bytes([0x11, 1, 9, 0x00, 1, 2, 3]).ljust(20, b"\x00")
+LINK_DOWN = bytes([0x11, 1, 0x41, 0x00, 0x40]).ljust(20, b"\x00")
+BATTERY_79 = bytes([0x11, 1, 5, 0x00, 79, 0x04, 0, 0]).ljust(20, b"\x00")
 REPEATED_BATTERY = bytes([0x11, 1, 5, 0x00, 81, 0x04, 0, 0]).ljust(20, b"\x00")
 
 
@@ -464,6 +466,36 @@ class ServiceProcessTests(unittest.TestCase):
         # main returns app.exec()'s code only after ReceiverList.stop() has closed every node, while an unhandled SIGTERM ends the process with -15
         self.assertEqual(process.wait(10), 0)
 
+    def testAUPowerOnlyMouseSavedAsHidppGetsItsHistoryBack(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        store = history.Store(folder)
+        self.assertTrue(store.ensureOpen())
+        store.db.execute("insert into mice (key, name, source, firstSeen, wakeSupport) values (?, ?, ?, ?, 1)", ("12ab34cd", "MX Master 3", "hidpp", int(time.time()) - 3600))
+        store.closeQuietly()
+        percentFile = os.path.join(self.privateBus.folder, "percent")
+        with open(percentFile, "w") as f:
+            f.write("55")
+        environment = {"STATE_DIRECTORY": folder, "MOUSE_BATTERY_STARTUP_WAIT": "2"}
+        with mock.patch.dict(os.environ, environment):
+            upowerLog = self.privateBus.startFake("fakeUPower.py", percentFile)
+            self.assertTrue(self.privateBus.waitForLine(upowerLog, "owns the upower name"))
+            serviceLog = self.privateBus.startFake("runService.py", "noBattery")
+
+        # the service says when the wait ends and UPower takes the key, and GetHistory has a budget that a polling loop would spend
+        self.assertTrue(self.privateBus.waitForLine(serviceLog, "Mouse 12ab34cd's history now comes from upower instead of hidpp", timeout=20.0))
+        answer = self.caller.call("GetHistory", arguments=["12ab34cd"])
+        found = json.loads(answer[0])
+        self.assertEqual((found["source"], found["wakeSupport"]), ("upower", False))
+        self.privateBus.fakes[-1][0].send_signal(signal.SIGTERM)
+        self.assertEqual(self.privateBus.fakes[-1][0].wait(10), 0)
+        db = sqlite3.connect(os.path.join(folder, history.FILE_NAME))
+        try:
+            newest = db.execute("select percent, origin from readings where mouseId = (select id from mice where key = ?) and origin in (?, ?) order by at desc, seq desc limit 1", ("12ab34cd", history.ORIGIN_UPOWER, history.ORIGIN_EVENT)).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(newest, (55, history.ORIGIN_UPOWER))
+
 
 class HistoryServiceTests(unittest.TestCase):
     def setUp(self):
@@ -518,6 +550,35 @@ class HistoryServiceTests(unittest.TestCase):
         self.recorder.store.lastAttempt = None
         summary = self.history()
         self.assertEqual((summary["key"], summary["name"], summary["source"]), ("02bc524c", "PRO X3 SUPERSTRIKE", "hidpp"))
+
+    def testTheCableCaseHandsOverAndBack(self):
+        self.recorder.startupWait = 0
+        percentFile = os.path.join(self.privateBus.folder, "percent")
+        with open(percentFile, "w") as f:
+            f.write("55")
+        with mock.patch.dict(os.environ, {"FAKE_UPOWER_SERIAL": "02-bc-52-4c", "FAKE_UPOWER_STATE": "1"}):
+            log = self.privateBus.startFake("fakeUPower.py", percentFile)
+        self.assertTrue(self.privateBus.waitForLine(log, "owns the upower name"))
+        device = self.startWithMouse()
+        glue = service.UPowerHistory(self.recorder, self.serviceBus)
+        self.addCleanup(glue.stop)
+        glue.start()
+        # HID++ owns the key while it reads, so UPower's charging reading is only kept
+        self.assertTrue(waitUntil(lambda: self.recorder.sources.get("02bc524c", {}).get(history.SOURCE_UPOWER) is not None and self.recorder.sources["02bc524c"][history.SOURCE_UPOWER].kept is not None))
+        device.send(LINK_DOWN)
+        self.assertTrue(waitUntil(lambda: self.recorder.entries["02bc524c"].source == history.SOURCE_UPOWER))
+        device.send(BATTERY_79)
+        self.assertTrue(waitUntil(lambda: self.recorder.entries["02bc524c"].source == history.SOURCE_HIDPP))
+        # the stop writes the rows still waiting out the wake set
+        self.receiverList.stop()
+        self.recorder.stop()
+        self.recorder.store.lastAttempt = None
+        self.assertTrue(self.recorder.available())
+        rows = self.recorder.store.db.execute("select origin, percent, charging from readings order by at, seq").fetchall()
+        gap = (history.ORIGIN_GAP, None, None)
+        # the first read, the sleep, UPower's charging level between gaps for the handovers, HID++'s battery event, and the stop's own gap
+        expected = [gap, (history.ORIGIN_READ, 81, 0), (history.ORIGIN_ASLEEP, None, None), gap, (history.ORIGIN_UPOWER, 55, hidpp.CHARGING_CHARGING), gap, (history.ORIGIN_EVENT, 79, 0), gap]
+        self.assertEqual(rows, expected)
 
     def testAnUnknownKeyAnswersAnEmptyHistory(self):
         summary = self.history("ffffffff")
@@ -859,6 +920,16 @@ class UPowerHistoryTests(unittest.TestCase):
             glue.start()
             glue.stop()
         self.assertEqual([call[0] for call in watcher.method_calls], ["watchOwner", "start", "stop"])
+
+    def testStopClearsUPowersKeptReadingsBeforeTheWatcherStops(self):
+        recorder = mock.Mock()
+        glue = service.UPowerHistory(recorder, QDBusConnection("unconnected"))
+        with mock.patch.object(glue, "watcher") as watcher:
+            order = mock.Mock()
+            order.attach_mock(recorder.clearUPower, "clearUPower")
+            order.attach_mock(watcher.stop, "watcherStop")
+            glue.stop()
+        self.assertEqual([call[0] for call in order.method_calls], ["clearUPower", "watcherStop"])
 
     def reading(self, key, percent, pathKey=False):
         return mock.call.addReading(key, hidpp.BatteryReading(percent, 0), history.ORIGIN_UPOWER, name="MX Master 3S", source=history.SOURCE_UPOWER, pathKey=pathKey)

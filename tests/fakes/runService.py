@@ -9,6 +9,7 @@ from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtDBus import QDBusConnection
 
 import hidpp
+import history
 import service
 import serviceState
 from tests.fakes.fakeDevice import FakeDevice, mouseHandler
@@ -25,6 +26,9 @@ def currentPercent():
 
 
 def handler(request):
+    # a mouse that never answers its battery read is one only UPower can read
+    if (len(sys.argv) > 2 and sys.argv[2] == "noBattery" and request[2] == 5 and (request[3] >> 4) == 1):
+        return []
     return mouseHandler(answers={(5, 0): [0x0F, 0x02], (5, 1): [currentPercent(), 0x04, 0, 0]})(request)
 
 
@@ -43,5 +47,7 @@ if (len(sys.argv) > 2 and sys.argv[2] == "failOnce"):
         return realEncode(receiverList)
 
     serviceState.encodeState = failingOnce
+if ("MOUSE_BATTERY_STARTUP_WAIT" in os.environ):
+    history.STARTUP_WAIT_SECONDS = float(os.environ["MOUSE_BATTERY_STARTUP_WAIT"])
 app = QCoreApplication(sys.argv[:1])
 sys.exit(service.main(QDBusConnection.connectToBus(sys.argv[1], "service")))

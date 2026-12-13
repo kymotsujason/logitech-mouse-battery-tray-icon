@@ -318,6 +318,7 @@ class UPowerHistory(QObject):
         self.watcher.start()
 
     def stop(self):
+        self.recorder.clearUPower()
         self.watcher.stop()
 
     def onMouse(self, mouse):
