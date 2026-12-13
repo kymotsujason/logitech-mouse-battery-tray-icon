@@ -139,6 +139,10 @@ class RecorderCase(unittest.TestCase):
         self.clock.now = START + seconds
         self.recorder.addMarker(key, origin, at=START + seconds)
 
+    def asleep(self, seconds, source=history.SOURCE_HIDPP, key=KEY):
+        self.clock.now = START + seconds
+        self.recorder.addMarker(key, history.ORIGIN_ASLEEP, source=source, at=START + seconds)
+
     @contextlib.contextmanager
     def db(self):
         db = sqlite3.connect(os.path.join(self.folder, history.FILE_NAME))
@@ -1200,6 +1204,202 @@ class SourceBoundaryTests(RecorderCase):
         self.assertEqual([row[9] for row in self.sessions()], [0, 0])
 
 
+class OwnershipTests(RecorderCase):
+    def source(self, key=KEY):
+        with self.db() as db:
+            return db.execute("select source from mice where key = ?", (key,)).fetchone()[0]
+
+    def kept(self, source=history.SOURCE_UPOWER, key=KEY):
+        state = self.recorder.sources.get(key, {}).get(source)
+        return None if state is None else state.kept
+
+    def testUPowerTakesTheKeyWhenHidppMarksASleep(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.assertEqual([row[2] for row in self.rows()], [50])
+        self.asleep(700)
+        self.at(710)
+        self.assertEqual([row[1] for row in self.rows()][-2:], [history.ORIGIN_GAP, history.ORIGIN_UPOWER])
+        self.assertEqual(self.rows()[-1][0], 700)
+        self.assertEqual(self.source(), "upower")
+
+    def testUPowerTakesTheKeyAfterForgetOnBothPaths(self):
+        # once with the entry deleted, and once with a pending reportsItselfSince keeping it, each with a kept UPower reading newer than HID++'s reading
+        for start, key, pending in ((0, KEY, False), (2000, OTHER, True)):
+            self.event(start, 50, key=key)
+            self.upower(start + 600, 48, key=key)
+            if (pending):
+                self.recorder.entries[key].pendingFlags["reportsItselfSince"] = START + start
+            self.clock.now = START + start + 700
+            self.recorder.forget(key)
+            self.assertEqual([row[:3] for row in self.rows()[-2:]], [(start + 700, history.ORIGIN_GAP, None), (start + 700, history.ORIGIN_UPOWER, 48)])
+            self.assertEqual(self.source(key), "upower")
+            self.assertEqual(self.recorder.entries[key].source, history.SOURCE_UPOWER)
+
+    def testUPowerTakesTheKeyAfterTheCantReadCall(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.clock.now = START + 700
+        self.recorder.cantRead(KEY)
+        self.at(710)
+        self.assertEqual(self.source(), "upower")
+        self.assertEqual(self.rows()[-1][:3], (700, history.ORIGIN_UPOWER, 48))
+
+    def testAHealthyHidppOwnerKeepsItsKeyThroughHoursOfQuiet(self):
+        self.event(0, 50)
+        for hour in range(1, 6):
+            self.upower(hour * 3600, 50 - hour)
+        self.assertEqual(self.source(), "hidpp")
+        self.assertEqual([row[2] for row in self.rows()], [50])
+        self.assertEqual(self.kept().reading.percent, 45)
+
+    def testAnOlderKeptReadingDoesntTakeTheKeyAtASleep(self):
+        self.event(0, 50)
+        # all in one wall clock second, ordered only by the monotonic arrival
+        self.clock.now = START + 10
+        steady = self.clock.monotonic()
+        self.recorder.addReading(KEY, battery(48), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 10, arrived=steady)
+        self.recorder.addReading(KEY, battery(49), history.ORIGIN_EVENT, at=START + 10, arrived=steady + 0.5)
+        self.recorder.addMarker(KEY, history.ORIGIN_ASLEEP, at=START + 10, arrived=steady + 0.9)
+        self.at(20)
+        self.assertEqual(self.source(), "hidpp")
+        self.assertEqual(self.kept().reading.percent, 48)
+
+    def testAReadFinishedBeforeALinkDownDoesntWakeHidpp(self):
+        self.event(0, 50)
+        self.upower(100, 48)
+        self.clock.now = START + 200
+        finished = self.clock.monotonic() - 5
+        self.recorder.addMarker(KEY, history.ORIGIN_ASLEEP, at=START + 200)
+        self.recorder.addReading(KEY, battery(49), history.ORIGIN_READ, at=START + 200, arrived=finished)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        self.assertFalse(self.recorder.isAwake(KEY, history.SOURCE_HIDPP))
+
+    def testAUPowerQuietEventClearsItsKeptReading(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.recorder.addMarker(KEY, history.ORIGIN_ASLEEP, source=history.SOURCE_UPOWER, at=START + 650)
+        self.assertIsNone(self.kept())
+        self.asleep(700)
+        self.at(710)
+        self.assertEqual(self.source(), "hidpp")
+
+    def testAUPowerForgetOfAKeyItDoesntOwnClearsItsKeptReading(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        self.assertNotIn(history.SOURCE_UPOWER, self.recorder.sources[KEY])
+        self.asleep(700)
+        self.at(710)
+        self.assertEqual(self.source(), "hidpp")
+
+    def testAnIdentifyReadingFromBeforeALinkDownIsStale(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.clock.now = START + 700
+        linkDown = self.clock.monotonic()
+        self.recorder.addMarker(KEY, history.ORIGIN_ASLEEP, at=START + 700, arrived=linkDown)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        # the identify's readAt is before the link down, while it reaches the recorder after it
+        self.clock.now = START + 710
+        self.recorder.addReading(KEY, battery(49), history.ORIGIN_READ, at=START + 710, arrived=linkDown - 1)
+        self.at(720)
+        self.assertEqual((self.recorder.entries[KEY].source, self.source()), (history.SOURCE_UPOWER, "upower"))
+        self.assertEqual(self.rows()[-1][:3], (700, history.ORIGIN_UPOWER, 48))
+        self.assertFalse(self.recorder.isAwake(KEY, history.SOURCE_HIDPP))
+        self.assertTrue(self.recorder.isAwake(KEY, history.SOURCE_UPOWER))
+
+    def testARepeatedUPowerRefreshKeepsItsFirstArrival(self):
+        self.upower(0, 48)
+        self.event(10, 50)
+        self.upower(20, 48)
+        self.assertEqual(self.kept().arrived, 0)
+        self.asleep(30)
+        self.at(40)
+        self.assertEqual(self.source(), "hidpp")
+
+    def testAHidppWakeMarkerDoesntTakeTheKeyButABatteryEventDoes(self):
+        self.upower(0, 50)
+        self.marker(100, history.ORIGIN_WAKE)
+        self.at(110)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        self.assertNotIn(history.ORIGIN_WAKE, [row[1] for row in self.rows()])
+        self.event(200, 49)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_HIDPP)
+        self.assertEqual([row[:3] for row in self.rows()[-2:]], [(200, history.ORIGIN_GAP, None), (200, history.ORIGIN_EVENT, 49)])
+        self.assertEqual(self.source(), "hidpp")
+
+    def testTheRegisterFoundGapDoesntHandTheKeyOver(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.marker(700, history.ORIGIN_GAP)
+        self.at(710)
+        self.assertEqual((self.recorder.entries[KEY].source, self.source()), (history.SOURCE_HIDPP, "hidpp"))
+        self.assertNotIn(history.ORIGIN_UPOWER, [row[1] for row in self.rows()])
+        self.assertEqual(self.kept().reading.percent, 48)
+
+    def testAMarkerRowDoesntChangeTheSavedSource(self):
+        self.upower(0, 50)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.marker(600, history.ORIGIN_WAKE)
+        self.assertEqual(self.rows()[-1][:2], (600, history.ORIGIN_WAKE))
+        self.assertEqual(self.source(), "upower")
+
+    def testAHandoverWritesTheOldOwnersHeldRowFirst(self):
+        self.event(0, 50)
+        self.event(3, 49)
+        self.upower(5, 48)
+        self.assertEqual([row[2] for row in self.rows()], [50])
+        self.recorder.cantRead(KEY)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (3, history.ORIGIN_EVENT, 49), (7, history.ORIGIN_GAP, None), (7, history.ORIGIN_UPOWER, 48)])
+
+    def testTheFirstRowAfterAHandoverIsWrittenEvenAtTheSameLevel(self):
+        self.upower(0, 50)
+        self.event(600, 50)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_UPOWER, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 50)])
+
+    def testAHandoverInsideForgetKeepsTheEntry(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.clock.now = START + 700
+        self.recorder.forget(KEY)
+        self.assertIn(KEY, self.recorder.entries)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        self.upower(1300, 47)
+        self.assertEqual([row[2] for row in self.rows() if row[1] == history.ORIGIN_UPOWER], [48, 47])
+
+    def testRuleFiveComparesWithTheOwnersTimesFromBeforeForget(self):
+        # a kept reading older than HID++'s newest reading, so a forget that dropped HID++'s times first would hand it over
+        self.event(0, 50)
+        self.upower(10, 48)
+        self.event(20, 49)
+        self.recorder.forget(KEY)
+        self.at(20)
+        self.assertEqual([row[2] for row in self.rows() if row[1] == history.ORIGIN_UPOWER], [])
+        self.assertNotIn(KEY, self.recorder.entries)
+        self.assertEqual(list(self.recorder.sources[KEY]), [history.SOURCE_UPOWER])
+
+    def testASecondMouseIsUntouchedByAHandover(self):
+        self.event(0, 50, key=OTHER)
+        self.event(0, 60)
+        self.upower(600, 58)
+        self.asleep(700)
+        self.at(710)
+        self.assertEqual((self.source(), self.source(OTHER)), ("upower", "hidpp"))
+        self.assertEqual(self.recorder.entries[OTHER].source, history.SOURCE_HIDPP)
+
+    def testAPathKeyNeverEntersTheMap(self):
+        self.assertTrue(self.recorder.available())
+        self.recorder.addReading("/org/freedesktop/UPower/devices/mouse_0", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, pathKey=True, at=START)
+        self.at(10)
+        self.recorder.cantRead("/dev/hidraw4#1", pathKey=True)
+        self.recorder.forget("/org/freedesktop/UPower/devices/mouse_0", source=history.SOURCE_UPOWER)
+        self.assertEqual(self.recorder.sources, {})
+        with self.db() as db:
+            self.assertEqual(db.execute("select count(*) from mice").fetchone()[0], 0)
+
+
 class ClockStepTests(RecorderCase):
     def testAHeldRowIsWrittenOnTimeAfterTheWallClockStepsBack(self):
         self.event(0, 50)
@@ -1824,9 +2024,12 @@ class RecorderTests(RecorderCase):
         self.event(0, 50)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        # load no longer gives the key to its saved source, so HID++ owns it this run through its own reading, and UPower's is kept instead of written
+        self.event(300, 50)
         self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 600)
         self.at(700)
-        self.assertEqual([row[2] for row in self.rows()], [50, None])
+        self.assertEqual([row[2] for row in self.rows() if row[1] != history.ORIGIN_GAP], [50, 50])
+        self.assertEqual(self.recorder.sources[KEY][history.SOURCE_UPOWER].kept.reading.percent, 49)
 
     def testAUPowerRowQueuedBeforeTheHidppSearchIsLeftOut(self):
         self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
@@ -1835,33 +2038,31 @@ class RecorderTests(RecorderCase):
         self.recorder.addMarker(KEY, history.ORIGIN_GAP, at=START + 1)
         self.event(1, 50)
         self.at(600)
-        self.assertEqual([row[1] for row in self.rows()], [history.ORIGIN_GAP, history.ORIGIN_EVENT])
+        # with no startup wait yet, UPower claims the key first and its row goes in before HID++ takes the key after a gap
+        self.assertEqual([row[1] for row in self.rows()], [history.ORIGIN_UPOWER, history.ORIGIN_GAP, history.ORIGIN_EVENT])
 
-    def testAHidppClaimAfterSavedUPowerRowsSavesTheSourceAsHidpp(self):
+    def testAHidppFlagCallAfterSavedUPowerRowsLeavesTheSourceAsUPower(self):
         self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
         self.at(10)
         self.recorder.setWakeSupport(KEY, True)
+        # a flag call from the source that doesn't own the key isn't applied, and only a reading saves a new source
         with self.db() as db:
-            self.assertEqual(db.execute("select source from mice").fetchone()[0], history.SOURCE_HIDPP)
+            self.assertEqual(db.execute("select source from mice").fetchone()[0], history.SOURCE_UPOWER)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
         self.recorder.addReading(KEY, battery(48), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 600)
         self.at(700)
-        self.assertEqual([row[2] for row in self.rows()], [49, None])
+        self.assertEqual([row[2] for row in self.rows()], [49, None, None, 48])
 
     def testASourceThatFailedToSaveIsSavedWhenTheMouseLoadsAgain(self):
         self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
         self.at(10)
-        real = self.recorder.store.transaction
-        calls = []
-
-        def failingOnce():
-            calls.append(1)
-            if (len(calls) == 1):
-                raise sqlite3.OperationalError("database or disk is full")
-            return real()
-        with mock.patch.object(self.recorder.store, "transaction", failingOnce):
-            self.recorder.setWakeSupport(KEY, True)
+        # the source is saved with HID++'s first saved reading now, not by the claim, so the failed save is HID++'s reading
+        with self.failOnce(sqlite3.OperationalError("database or disk is full")):
+            self.event(600, 50)
+        with self.db() as db:
+            self.assertEqual(db.execute("select source from mice").fetchone()[0], history.SOURCE_UPOWER)
+        self.event(1200, 48)
         with self.db() as db:
             self.assertEqual(db.execute("select source from mice").fetchone()[0], history.SOURCE_HIDPP)
 
@@ -2197,11 +2398,12 @@ class RecorderTests(RecorderCase):
         real = self.failQuery(sqlite3.OperationalError("disk I/O error"))
         self.recorder.addReading("9a1b2c3d", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
         entry = self.recorder.entries["9a1b2c3d"]
-        self.assertEqual((entry.source, entry.pending), (None, []))
-        self.assertIn("Couldn't read the history: disk I/O error", self.errors.getvalue())
+        # with no startup wait yet, UPower claims a key with no owner without asking the saved history
+        self.assertEqual((entry.source, len(entry.pending)), (history.SOURCE_UPOWER, 1))
+        self.assertEqual(self.errors.getvalue(), "")
         self.recorder.store.db = real
         self.recorder.addReading("9a1b2c3d", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 60)
-        self.assertEqual((entry.source, len(entry.pending)), (history.SOURCE_UPOWER, 1))
+        self.assertEqual((entry.source, len(entry.pending)), (history.SOURCE_UPOWER, 2))
 
     def testAMouseWhoseReadingsDontChangeIsSavedOnceAFailedOpenIsRetried(self):
         self.assertTrue(self.recorder.available())
@@ -2268,29 +2470,34 @@ class RecorderTests(RecorderCase):
         with mock.patch.object(sqlite3, "connect", failing):
             self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 600)
         entry = self.recorder.entries[KEY]
-        self.assertEqual((entry.source, entry.pending), (None, []))
+        # with no startup wait yet, UPower claims the key without asking the saved history, and its rows go in once the history opens
+        self.assertEqual((entry.source, len(entry.pending)), (history.SOURCE_UPOWER, 1))
         self.clock.now = START + 600 + history.OPEN_RETRY_SECONDS
         self.recorder.addReading(KEY, battery(48), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 1200)
         self.at(1300)
-        self.assertEqual(([row[2] for row in self.rows()], entry.source), ([50, None], history.SOURCE_HIDPP))
+        self.assertEqual(([row[2] for row in self.rows()], entry.source), ([50, None, None, 49, 48], history.SOURCE_UPOWER))
 
     def testAHistoryThatNeverOpensLetsUPowerHaveTheKey(self):
         self.recorder.store.tooNew = True
         self.recorder.addReading("9a1b2c3d", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
         self.assertEqual(self.recorder.entries["9a1b2c3d"].source, history.SOURCE_UPOWER)
 
-    def testAUPowerRowWaitingWhenLoadFindsAHidppKeyIsLeftOut(self):
+    def testAUPowerRowWaitingWhenLoadFindsAHidppKeyIsWritten(self):
         self.event(0, 50)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
-        with mock.patch.object(self.recorder, "isHidppKey", return_value=False):
-            self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 600)
+        self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 600)
         self.at(700)
-        self.assertEqual(([row[2] for row in self.rows()], self.recorder.entries[KEY].source), ([50, None], history.SOURCE_HIDPP))
+        # load no longer gives the key to its saved source, so UPower's claim stands and its reading saves the new source
+        self.assertEqual(([row[2] for row in self.rows()], self.recorder.entries[KEY].source), ([50, None, None, 49], history.SOURCE_UPOWER))
+        with self.db() as db:
+            self.assertEqual(db.execute("select source from mice").fetchone()[0], history.SOURCE_UPOWER)
 
     def testACorruptHidppLookupForAUPowerReadingMarksTheHistoryCorrupt(self):
         self.failQuery(corruption())
         self.recorder.addReading("9a1b2c3d", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
+        # with no startup wait yet there's no saved source lookup, so the write's load is what finds the corruption
+        self.at(10)
         self.assertFalse(self.recorder.store.isOpen())
         self.assertTrue(os.path.exists(os.path.join(self.folder, history.INTEGRITY_FLAG)))
         self.assertFalse(self.recorder.available())

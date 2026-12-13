@@ -80,6 +80,12 @@ READING_ORIGINS = (ORIGIN_EVENT, ORIGIN_READ, ORIGIN_UPOWER)
 MARKER_ORIGINS = (ORIGIN_WAKE, ORIGIN_ASLEEP, ORIGIN_GAP)
 SOURCE_HIDPP = "hidpp"
 SOURCE_UPOWER = "upower"
+EVENT_READING = "reading"
+EVENT_QUIET = "quiet"
+EVENT_MARKER = "marker"
+EVENT_FLAG = "flag"
+# a source that hasn't made a flag call this run, apart from None, a call that didn't answer
+UNSET = object()
 
 DISCHARGE = 0
 CHARGE = 1
@@ -218,6 +224,10 @@ def sourceOf(origin):
     if (origin in (ORIGIN_EVENT, ORIGIN_READ)):
         return SOURCE_HIDPP
     return None
+
+
+def otherSource(source):
+    return SOURCE_UPOWER if source == SOURCE_HIDPP else SOURCE_HIDPP
 
 
 def secondsBetween(startAt, startElapsed, endAt, endElapsed):
@@ -1295,12 +1305,34 @@ class Track:
         writer.updateReportsItself(row.at)
 
 
+class KeptReading:
+    def __init__(self, reading, origin, name, arrived):
+        self.reading = reading
+        self.origin = origin
+        self.name = name
+        self.arrived = arrived
+
+
+class SourceState:
+    # what one source has done with one key this run, on the monotonic clock, kept apart from the entry since forget can drop the entry and load replaces the track
+    def __init__(self):
+        self.kept = None
+        self.flag = UNSET
+        self.readAt = None
+        self.quietAt = None
+        # UPower sends its cached values again on any property change, so a repeat keeps the time they first came
+        self.seen = None
+        self.seenAt = None
+
+
 class MouseEntry:
     def __init__(self, key, persist):
         self.key = key
         self.persist = persist
         self.name = None
+        # the source that owns the key this run, and the one the mouse's row has saved
         self.source = None
+        self.savedSource = None
         self.mouseId = None
         self.loaded = False
         self.track = Track()
@@ -1346,6 +1378,8 @@ class Recorder(QObject):
         self.opened = 0
         self.rebuilds = 0
         self.entries = {}
+        # each key's state by source, for keys with a history only, since a path key can't be handed over
+        self.sources = {}
         # one count for the whole recorder, so a mouse forgotten and seen again never gets a revision an old reply already has
         self.revisions = 0
         self.newMice = NEW_MICE_BURST
@@ -1413,13 +1447,21 @@ class Recorder(QObject):
         # a mouse that left is dropped after its rows go out, so identities that come and go don't pile up, and one that comes back loads its saved flags again
         self.followClock()
         entry = self.entries.get(key)
+        if (key in self.sources):
+            self.noteQuiet(key, source, self.monotonic())
         if (entry is None or (entry.source is not None and entry.source != source)):
+            self.dropSource(key, source)
             return
         pending = entry.pending
         entry.pending = []
         for row in pending:
             self.process(entry, row)
         self.flushHeld(entry)
+        # the handover check reads the owner's times before they're dropped, and a key it hands over stays for the other source
+        if (entry.persist and self.afterQuiet(entry)):
+            self.schedule()
+            return
+        self.dropSource(key, source)
         # a flag change or a row the database hasn't taken yet would be lost, so that entry stays for the retry, unless no save ever will or the mouse has no row to save it to
         if ((entry.pendingFlags or entry.unsaved is not None) and entry.persist and entry.mouseId is not None and self.store is not None and not self.store.neverOpens()):
             self.schedule()
@@ -1483,51 +1525,154 @@ class Recorder(QObject):
         self.store.works(FAILED_EXPORT, "The history can be copied for an export again")
         return data
 
-    def claim(self, entry, source):
-        # one mouse never gets two histories, so UPower's rows for a mouse read over HID++ are left out
+    def claimPath(self, entry, source):
+        # a path key can't be handed over, so HID++ takes it and UPower gets it unless HID++ has it
         if (source == SOURCE_HIDPP):
             if (entry.source == SOURCE_UPOWER):
-                self.takeFromUPower(entry)
+                entry.pending = []
+                entry.held = None
+                entry.latest = None
+                entry.latestBroken = True
+                entry.unsaved = None
             entry.source = SOURCE_HIDPP
             return True
         if (entry.source == SOURCE_HIDPP):
             return False
-        if (entry.source is None):
-            hidppKey = self.isHidppKey(entry)
-            # a lookup that failed, or a history that isn't open yet, drops this reading and leaves the next one to ask again
-            if (hidppKey is None):
-                return False
-            if (hidppKey):
-                entry.source = SOURCE_HIDPP
-                return False
         entry.source = SOURCE_UPOWER
         return True
 
-    def takeFromUPower(self, entry):
-        # UPower can name a mouse before the HID++ search does, so its rows still waiting are dropped and the saved source moves over
+    def sourceState(self, key, source):
+        states = self.sources.setdefault(key, {})
+        if (source not in states):
+            states[source] = SourceState()
+        return states[source]
+
+    def dropSource(self, key, source):
+        states = self.sources.get(key)
+        if (states is None):
+            return
+        states.pop(source, None)
+        if (not states):
+            del self.sources[key]
+
+    def isAwake(self, key, source):
+        state = self.sources.get(key, {}).get(source)
+        if (state is None or state.readAt is None):
+            return False
+        return state.quietAt is None or state.quietAt < state.readAt
+
+    def inWait(self):
+        return False
+
+    def mayClaim(self, entry, source):
+        return True
+
+    def applyOwnerFlag(self, entry):
+        pass
+
+    def noteQuiet(self, key, source, arrived):
+        state = self.sourceState(key, source)
+        state.quietAt = arrived if state.quietAt is None else max(state.quietAt, arrived)
+        state.kept = None
+
+    def admit(self, entry, source, kind, arrived, kept=None):
+        state = self.sourceState(entry.key, source)
+        if (kind == EVENT_QUIET):
+            self.noteQuiet(entry.key, source, arrived)
+        # a reading that arrived before its source's newest quiet event was taken while the source still had the mouse, so it says nothing about now
+        stale = kind == EVENT_READING and state.quietAt is not None and arrived < state.quietAt
+        if (kind == EVENT_READING and not stale):
+            state.readAt = arrived if state.readAt is None else max(state.readAt, arrived)
+        owner = entry.source
+        if (owner == source):
+            return True
+        if (stale):
+            return False
+        if (owner is None):
+            if (not self.mayClaim(entry, source)):
+                if (kind == EVENT_READING):
+                    state.kept = kept
+                return False
+            self.claimKey(entry, source, kind, arrived)
+            return True
+        other = self.sourceState(entry.key, owner)
+        # HID++ readings are finer, so they always take the key, while UPower's take it only from an idle owner whose newest reading is older
+        if (kind == EVENT_READING and (source == SOURCE_HIDPP or (not self.inWait() and not self.isAwake(entry.key, owner) and (other.readAt is None or arrived > other.readAt)))):
+            self.handOver(entry, source)
+            return True
+        if (kind == EVENT_READING):
+            state.kept = kept
+        return False
+
+    def claimKey(self, entry, source, kind, arrived):
+        entry.source = source
+        states = self.sources[entry.key]
+        states[source].kept = None
+        other = states.get(otherSource(source))
+        if (kind == EVENT_READING and other is not None and other.kept is not None and other.kept.arrived < arrived):
+            other.kept = None
+        self.applyOwnerFlag(entry)
+
+    def handOver(self, entry, source):
+        # the old owner's rows in memory go in under it first, the way forget writes them
+        pending = entry.pending
         entry.pending = []
-        entry.held = None
+        for row in pending:
+            self.process(entry, row)
+        self.flushHeld(entry)
+        # a retry after the gap would save the old owner's level as the new owner's
+        entry.unsaved = None
+        # the wake flag belongs to the source that sent it, while reports on its own are about the mouse
+        entry.pendingFlags.pop("wakeSupport", None)
+        entry.source = source
+        # a HID++ read is never compared with a UPower level for a missed step
         entry.latest = None
         entry.latestBroken = True
-        entry.unsaved = None
-        if (not entry.persist or not entry.loaded):
+        entry.needsGap = True
+        entry.track.boundary = True
+        self.sourceState(entry.key, source).kept = None
+        self.applyOwnerFlag(entry)
+
+    def afterQuiet(self, entry):
+        # once the owner goes quiet, the other source's kept reading takes the key when it's newer than the owner's newest reading, dated now
+        if (self.inWait() or entry.source is None):
+            return False
+        states = self.sources.get(entry.key, {})
+        owner = states.get(entry.source)
+        other = states.get(otherSource(entry.source))
+        if (other is None or other.kept is None):
+            return False
+        kept = other.kept
+        if (owner is not None and owner.readAt is not None and kept.arrived <= owner.readAt):
+            return False
+        self.handOver(entry, otherSource(entry.source))
+        row = readingRow(kept.reading, kept.origin, int(self.clock()), self.monotonic(), self.bootNow())
+        if (kept.name and kept.name != entry.name):
+            entry.name = kept.name
+            entry.nameChanged = True
+        self.write(entry, row)
+        entry.latest = row
+        entry.latestBroken = False
+        return True
+
+    def cantRead(self, key, pathKey=False, arrived=None):
+        # HID++ lost the mouse by a route that saves no marker, so its quiet time moves and no row is written
+        self.followClock()
+        entry = self.entries.get(key)
+        if (pathKey or (entry is not None and not entry.persist)):
             return
-        # a reopen in between unloads the mouse, and loading it again saves the source
-        if (not self.ready() or not entry.loaded):
-            return
-        try:
-            with self.store.transaction() as db:
-                db.execute("update mice set source = ? where id = ?", (SOURCE_HIDPP, entry.mouseId))
-        except sqlite3.Error as error:
-            self.writeFailed(entry, error)
-            # loading again saves the source once the database answers
-            self.unload(entry)
+        self.noteQuiet(key, SOURCE_HIDPP, self.monotonic() if arrived is None else arrived)
+        if (entry is not None and entry.source == SOURCE_HIDPP and self.afterQuiet(entry)):
+            self.schedule()
 
     def setWakeSupport(self, key, supported, pathKey=False, source=SOURCE_HIDPP):
         # None is a lookup that didn't answer, which leaves the saved flag as it is and counts wakes as unseen until one answers
         self.followClock()
         entry = self.entryFor(key, pathKey)
-        if (not self.claim(entry, source)):
+        if (not entry.persist):
+            if (not self.claimPath(entry, source)):
+                return
+        elif (not self.admit(entry, source, EVENT_FLAG, self.monotonic())):
             return
         if (supported is None):
             entry.track.wakesUnseen = True
@@ -1565,8 +1710,21 @@ class Recorder(QObject):
         arrived = self.monotonic() if arrived is None else arrived
         elapsed = self.bootNow()
         entry = self.entryFor(key, pathKey)
-        if (not self.claim(entry, source)):
-            return
+        if (not entry.persist):
+            if (not self.claimPath(entry, source)):
+                return
+        else:
+            compareAt = arrived
+            if (source == SOURCE_UPOWER):
+                state = self.sourceState(key, source)
+                seen = (reading.percent, reading.level, reading.charging)
+                if (seen == state.seen):
+                    compareAt = state.seenAt
+                else:
+                    state.seen = seen
+                    state.seenAt = arrived
+            if (not self.admit(entry, source, EVENT_READING, compareAt, KeptReading(reading, origin, name, compareAt))):
+                return
         if (name and name != entry.name):
             entry.name = name
             entry.nameChanged = True
@@ -1629,24 +1787,6 @@ class Recorder(QObject):
         entry.revision = self.revisions
         self.changed.emit(entry.key)
 
-    def isHidppKey(self, entry):
-        # a key only UPower has named this run is still a HID++ mouse when its saved history says so
-        if (not entry.persist or self.store is None):
-            return False
-        if (not self.available()):
-            # a history that may still open could say the key is HID++, so the reading is dropped and the next one asks again
-            return False if self.store.neverOpens() else None
-        try:
-            found = self.store.db.execute("select source from mice where key = ?", (entry.key,)).fetchone()
-        except sqlite3.Error as error:
-            if (isCorruption(error)):
-                self.markCorrupt(error)
-            else:
-                self.store.say("Couldn't read the history: " + describe(error), FAILED_READ)
-            return None
-        self.store.works(FAILED_READ, "The history can be read again")
-        return found is not None and found[0] == SOURCE_HIDPP
-
     def checkMissedStep(self, entry, row):
         base = entry.latest
         # a read after a marker isn't compared, since the mouse may have charged elsewhere or while the PC was off
@@ -1664,7 +1804,10 @@ class Recorder(QObject):
         at = int(self.clock() if at is None else at)
         arrived = self.monotonic() if arrived is None else arrived
         entry = self.entryFor(key, pathKey)
-        if (not self.claim(entry, source)):
+        if (not entry.persist):
+            if (not self.claimPath(entry, source)):
+                return
+        elif (not self.admit(entry, source, EVENT_QUIET if origin == ORIGIN_ASLEEP else EVENT_MARKER, arrived)):
             return
         marker = Row(at, origin, arrived=arrived, elapsed=self.bootNow())
         if (origin == ORIGIN_WAKE):
@@ -1682,6 +1825,8 @@ class Recorder(QObject):
         for row in late:
             self.process(entry, Row(at, row.origin, row.percent, row.level, row.charging, row.power, row.millivolts, row.arrived, marker.elapsed))
         entry.latestBroken = True
+        if (entry.persist and origin == ORIGIN_ASLEEP):
+            self.afterQuiet(entry)
         self.schedule()
 
     def tick(self):
@@ -1829,6 +1974,7 @@ class Recorder(QObject):
             with self.store.transaction():
                 cursor = db.execute("insert into mice (key, name, source, firstSeen, reportsItselfSince, wakeSupport) values (?, ?, ?, ?, ?, ?)", (entry.key, entry.name, entry.source, firstSeen, entry.track.reportsItselfSince, int(entry.track.wakeSupport)))
             entry.mouseId = cursor.lastrowid
+            entry.savedSource = entry.source
             entry.runSince = firstSeen
             entry.runAfter = None
             # a row made after some were left out means they're being saved again
@@ -1836,14 +1982,13 @@ class Recorder(QObject):
             track = Track(entry.track.wakeSupport, entry.track.reportsItselfSince)
         else:
             entry.mouseId = found[0]
-            if (found[3] == SOURCE_HIDPP):
-                entry.source = SOURCE_HIDPP
+            entry.savedSource = found[3]
             track = Track(bool(found[2]), found[1])
             # a flag change made while the history wasn't open is newer than the saved one
             track.wakeSupport = entry.pendingFlags.get("wakeSupport", track.wakeSupport)
             track.reportsItselfSince = entry.pendingFlags.get("reportsItselfSince", track.reportsItselfSince)
             with self.store.transaction():
-                db.execute("update mice set name = coalesce(?, name), source = ? where id = ?", (entry.name, entry.source, entry.mouseId))
+                db.execute("update mice set name = coalesce(?, name) where id = ?", (entry.name, entry.mouseId))
                 self.writeFlags(db, entry)
             saved = savedTrack(db, entry.mouseId, self.store.trackPercents)
             if (saved is not None):
@@ -1915,10 +2060,11 @@ class Recorder(QObject):
             session.lastPercent = lastPercent[0]
 
     def write(self, entry, row):
-        saving = self.ensureLoaded(entry)
-        # loading can find the key saved as HID++, and a UPower reading already waiting doesn't belong in that history
-        if (row.origin == ORIGIN_UPOWER and entry.source == SOURCE_HIDPP):
+        # one mouse never gets two sources' readings mixed in, so a reading from the source that doesn't own the key is left out
+        rowSource = sourceOf(row.origin)
+        if (rowSource is not None and rowSource != entry.source):
             return
+        saving = self.ensureLoaded(entry)
         if (saving and not self.takeBudget(entry)):
             # a row left out is handled like a failed write, so the next one saved follows a gap and nothing across it counts as whole
             entry.needsGap = True
@@ -1931,6 +2077,10 @@ class Recorder(QObject):
                     if (entry.nameChanged):
                         db.execute("update mice set name = ? where id = ?", (entry.name, entry.mouseId))
                     self.writeFlags(db, entry)
+                    # only a reading saves a new source, so a claim with nothing but a marker or a flag leaves the saved one
+                    savesSource = rowSource is not None and entry.savedSource != entry.source
+                    if (savesSource):
+                        db.execute("update mice set source = ? where id = ?", (entry.source, entry.mouseId))
                     track = entry.track.copy()
                     if (entry.needsGap and row.origin != ORIGIN_GAP):
                         track.applyMarker(Row(row.at, ORIGIN_GAP, elapsed=row.elapsed), writer)
@@ -1947,6 +2097,8 @@ class Recorder(QObject):
             entry.unsaved = None
             entry.retryAt = None
             entry.track = track
+            if (savesSource):
+                entry.savedSource = entry.source
             if (entry.runTracked):
                 entry.runSince = row.at if entry.runSince is None else min(entry.runSince, row.at)
                 entry.runTracked = entry.runAfter is None or entry.runSince > entry.runAfter
