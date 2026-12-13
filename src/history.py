@@ -2910,7 +2910,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         slotEnd = slotStart + seconds
         # the newest slot ends at the query's own second, and a reading made during that second belongs in it
         limit = slotEnd + 1 if slot == count - 1 else slotEnd
-        peak = None
+        chargedPeak = None
         while (index < len(rows) and rows[index][0] < limit):
             at, origin, percent, levelName, millivolts = rows[index]
             if (origin == ORIGIN_GAP):
@@ -2920,13 +2920,16 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 level = (percent, levelName, millivolts)
                 lastRead = level
                 value = rowValue(percent, levelName, millivolts)
-                if (value is not None and (peak is None or value > rowValue(*peak))):
-                    peak = level
+                # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
+                if (peaks and value is not None and at >= slotStart and any(chargeStart < at <= chargeEnd for chargeStart, chargeEnd in charges) and (chargedPeak is None or value > rowValue(*chargedPeak))):
+                    chargedPeak = level
             index += 1
         charged = any(chargeStart < limit and chargeEnd > slotStart for chargeStart, chargeEnd in charges)
         seen.append(lastRead)
-        if (peaks and charged and peak is not None):
-            slots.append([slotEnd, peak[0], peak[1], peak[2], charged])
+        if (peaks):
+            charged = chargedPeak is not None
+        if (peaks and charged):
+            slots.append([slotEnd, chargedPeak[0], chargedPeak[1], chargedPeak[2], charged])
         elif (level is None):
             slots.append([slotEnd, None, None, None, charged])
         else:

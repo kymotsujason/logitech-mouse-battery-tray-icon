@@ -5532,6 +5532,35 @@ class SummaryTests(RecorderCase):
         recent, estimated = history.recentSlots(self.database, 1, int(START + 12 * 60 * 60), 1, 12 * 60 * 60)
         self.assertEqual(recent[0][1:], [94, None, None, True])
 
+    def testAChargedMonthSlotsPeakIgnoresReadingsBeforeItsStart(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        now = int(START + 30 * 24 * 60 * 60)
+        first = now - 60 * history.SLOT_SECONDS
+        self.addReadingRow(first - 2 * 24 * 60 * 60 - START, percent=100)
+        self.addSession(history.CHARGE, first - START + 60, first - START + 3000, 70, 80)
+        self.addReadingRow(first - START + 100, percent=70, charging=1)
+        self.addReadingRow(first - START + 2000, percent=80, charging=1)
+        slots, estimated = history.recentSlots(self.database, 1, now, 60, history.SLOT_SECONDS, coarse=True, peaks=True)
+        self.assertEqual(slots[0][1:], [80, None, None, True])
+
+    def testAChargedMonthSlotNamesTheChargesOwnHighestReading(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        self.addReadingRow(60, percent=85)
+        self.addSession(history.CHARGE, 2 * 60 * 60, 5 * 60 * 60, 75, 80)
+        self.addReadingRow(2 * 60 * 60 + 1000, percent=75, charging=1)
+        self.addReadingRow(5 * 60 * 60, percent=80, charging=1)
+        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual(slots[0][1:], [80, None, None, True])
+
+    def testAChargeSavedAcrossARestLeavesItsEdgeSlotsUncharged(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        halfDay = 12 * 60 * 60
+        self.addReadingRow(60, percent=40)
+        self.addSession(history.CHARGE, 60, 2 * halfDay + 100, 40, 95, inferred=1)
+        self.addReadingRow(2 * halfDay + 100, percent=95)
+        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[1:] for slot in slots[:3]], [[40, None, None, False], [40, None, None, False], [95, None, None, True]])
+
     def testAChargedMonthSlotsPeakComparesRoughLevelsByHeight(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addRoughRow(60, level="low")
@@ -5562,6 +5591,8 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(60, percent=30)
         self.addSession(history.CHARGE, 2 * 60 * 60, 3 * 60 * 60, 30, 80)
         self.addSession(history.CHARGE, 5 * 60 * 60, 6 * 60 * 60, 70, 90)
+        # a month slot counts as charged by its own readings inside a charge
+        self.addReadingRow(3 * 60 * 60, percent=80, charging=1)
         slots = self.recorder.levels(KEY, "halfYear")["slots"]
         self.assertEqual([slot[3] for slot in slots if slot[3]], [2])
         # the month's slots are twelve hours long and the 0th starts at START
@@ -5601,9 +5632,12 @@ class SummaryTests(RecorderCase):
         self.clock.now = START + now + 0.4
         newest = self.recorder.summary(KEY)["recent"][-1]
         self.assertEqual((newest[1], newest[4]), (70, True))
-        for name in ("day", "week", "month"):
+        for name in ("day", "week"):
             newest = self.recorder.levels(KEY, name)["slots"][-1]
             self.assertEqual((newest[1], newest[4]), (70, True), name)
+        # the month needs a reading after the charge's start, and this one is at it
+        newest = self.recorder.levels(KEY, "month")["slots"][-1]
+        self.assertEqual((newest[1], newest[4]), (70, False))
         for name in history.SPAN_RANGES:
             newest = self.recorder.levels(KEY, name)["slots"][-1]
             self.assertEqual((newest[1], newest[3]), (70, 1), name)
