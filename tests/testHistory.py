@@ -1211,7 +1211,7 @@ class SourceBoundaryTests(RecorderCase):
         self.assertTrue(self.recorder.ensureLoaded(entry))
         self.assertTrue(self.recorder.store.sessionSource)
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
-        # a history whose sessions have no source column gives the session the mouse's saved source
+        # a history whose sessions have no source column gives the session the source of the reading it started with, which is UPower's here
         entry = self.restart()
         with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
             self.assertTrue(self.recorder.ensureLoaded(entry))
@@ -1341,8 +1341,8 @@ class OwnershipTests(RecorderCase):
         self.assertEqual(self.rows()[-1][0], 700)
         self.assertEqual(self.source(), "upower")
 
-    def testUPowerTakesTheKeyAfterForgetOnBothPaths(self):
-        # once with the entry deleted, and once with a pending reportsItselfSince keeping it, each with a kept UPower reading newer than HID++'s reading
+    def testUPowerTakesTheKeyAfterForgetWithOrWithoutAPendingFlag(self):
+        # once with no flag pending and once with a pending reportsItselfSince, each with a kept UPower reading newer than HID++'s reading, so forget hands the key over and keeps the entry both times
         for start, key, pending in ((0, KEY, False), (2000, OTHER, True)):
             self.event(start, 50, key=key)
             self.upower(start + 600, 48, key=key)
@@ -1516,6 +1516,8 @@ class OwnershipTests(RecorderCase):
             self.upower(700, 45)
         self.clock.now = START + 710
         self.recorder.forget(KEY)
+        self.assertIn((600, history.ORIGIN_EVENT, 47), [row[:3] for row in self.rows()])
+        self.assertEqual(self.source(), "upower")
         self.assertNotIn("lost a row", self.errors.getvalue())
 
     def testAnAsleepMarkerSavesTheUnsavedReadingFirst(self):
@@ -3098,6 +3100,8 @@ class RecorderTests(RecorderCase):
         self.recorder.addReading("9a1b2c3d", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START)
         entry = self.recorder.entries["9a1b2c3d"]
         self.assertEqual((entry.source, entry.pending), (None, []))
+        kept = self.recorder.sources["9a1b2c3d"][history.SOURCE_UPOWER].kept
+        self.assertEqual((kept.reading.percent, kept.origin), (70, history.ORIGIN_UPOWER))
         self.assertIn("Couldn't read the history: disk I/O error", self.errors.getvalue())
         self.recorder.store.db = real
         self.clock.now = START + 30
