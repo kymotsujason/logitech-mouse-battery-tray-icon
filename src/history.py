@@ -1370,6 +1370,8 @@ class MouseEntry:
         self.savedWakeSupport = None
         self.mouseId = None
         self.loaded = False
+        # the track holds the saved reports on its own flag once a load put it there, which a lookup alone or a failed load doesn't
+        self.knowsSavedFlag = False
         self.track = Track()
         self.pending = []
         self.held = None
@@ -1965,8 +1967,8 @@ class Recorder(QObject):
     def checkMissedStep(self, entry, row):
         base = entry.latest
         # a read after a marker isn't compared, since the mouse may have charged elsewhere or while the PC was off
-        # memory knows the saved flag once the mouse loaded, while before that a clear goes in with the load
-        if ((entry.track.reportsItselfSince is None and entry.mouseId is not None) or base is None or entry.latestBroken):
+        # memory knows the saved flag once a load put it in the track, while before that a clear goes in with the load
+        if ((entry.track.reportsItselfSince is None and entry.knowsSavedFlag) or base is None or entry.latestBroken):
             return
         if (base.percent is None or row.percent is None or abs(row.percent - base.percent) < CLEAR_POINTS):
             return
@@ -2152,6 +2154,7 @@ class Recorder(QObject):
             return False
         memory = entry.track
         flags = dict(entry.pendingFlags)
+        knew = entry.knowsSavedFlag
         try:
             self.load(entry)
         except sqlite3.Error as error:
@@ -2165,6 +2168,7 @@ class Recorder(QObject):
         self.unload(entry)
         entry.track = memory
         entry.pendingFlags = flags
+        entry.knowsSavedFlag = knew
         # the load learned the saved flag, which the rows still to come are judged with, as after any load
         self.applyOwnerFlag(entry)
         return False
@@ -2267,6 +2271,7 @@ class Recorder(QObject):
         entry.track = track
         entry.committed = track
         entry.loaded = True
+        entry.knowsSavedFlag = True
         entry.pendingFlags = {}
         # the saved row's flag can be another source's, so the owner's own call from this run goes over it
         self.applyOwnerFlag(entry)

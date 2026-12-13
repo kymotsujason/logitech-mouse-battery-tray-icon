@@ -2968,6 +2968,42 @@ class ReportsItselfTests(RecorderCase):
         self.at(1800)
         self.assertEqual((self.recorder.reportsItself(KEY), self.savedFlags()[0]), (False, None))
 
+    def testAClearAfterAPartialLoadClearsTheSavedFlag(self):
+        self.event(0, 60)
+        self.event(900, 59)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        self.assertTrue(self.recorder.ready())
+        # the mouse lookup works and the load's own transaction fails, so the track memory holds is never replaced
+        with mock.patch.object(self.recorder.store, "transaction", side_effect=sqlite3.OperationalError("database is locked")):
+            self.recorder.setWakeSupport(KEY, True)
+            self.marker(1000, history.ORIGIN_GAP)
+            self.event(1000, 59, origin=history.ORIGIN_READ)
+            self.event(1200, 55, origin=history.ORIGIN_READ)
+        entry = self.recorder.entries[KEY]
+        self.assertEqual((entry.mouseId, entry.loaded), (1, False))
+        self.at(2000)
+        self.assertEqual((self.recorder.reportsItself(KEY), self.savedFlags()[0]), (False, None))
+
+    def testAClearAfterAFailedQueueSaveClearsTheSavedFlag(self):
+        self.event(0, 60)
+        self.event(900, 59)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        with self.failOpening():
+            self.recorder.setWakeSupport(KEY, True)
+            self.marker(1000, history.ORIGIN_GAP)
+            self.event(1000, 59, origin=history.ORIGIN_READ)
+        # the load learns the saved flag, while the failed save puts back the track memory had before it
+        self.clock.now = START + 1600
+        self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
+        self.recorder.tick()
+        self.assertEqual(len(self.failedQueries), 1)
+        self.assertTrue(self.recorder.entries[KEY].queueFailed)
+        self.event(1700, 55, origin=history.ORIGIN_READ)
+        self.at(2400)
+        self.assertEqual((self.recorder.reportsItself(KEY), self.savedFlags()[0]), (False, None))
+
     def testAFlagSetWhileTheHistoryIsDownIsSavedForAMouseAlreadySaved(self):
         self.event(0, 60)
         self.recorder.stop()
