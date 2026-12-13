@@ -1716,6 +1716,8 @@ class Recorder(QObject):
         if (entry.unsaved is not None or "wakeSupport" in entry.pendingFlags):
             self.retrySave(entry, self.monotonic())
         # a row still unsaved can't go in after the new owner's rows without breaking their order, so it's dropped
+        if (entry.unsaved is not None):
+            printLine("Mouse " + hidpp.escapedText(entry.key) + " lost a row the history didn't take when it moved to " + source)
         entry.unsaved = None
         # the wake flag belongs to the source that sent it, while reports on its own are about the mouse
         entry.pendingFlags.pop("wakeSupport", None)

@@ -1492,6 +1492,16 @@ class OwnershipTests(RecorderCase):
         self.at(710 + history.OPEN_RETRY_SECONDS)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (710, history.ORIGIN_GAP, None), (710, history.ORIGIN_UPOWER, 45)])
         self.assertEqual(self.source(), "upower")
+        self.assertIn("Mouse " + KEY + " lost a row the history didn't take when it moved to upower", self.errors.getvalue())
+
+    def testAHandoverThatSavesTheOldOwnersRowSaysNothingWasLost(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+        self.clock.now = START + 710
+        self.recorder.forget(KEY)
+        self.assertNotIn("lost a row", self.errors.getvalue())
 
     def testAnAsleepMarkerSavesTheUnsavedReadingFirst(self):
         self.event(0, 50)
