@@ -3827,7 +3827,9 @@ class RecorderTests(RecorderCase):
         self.at(700)
         self.assertEqual((KEY in self.recorder.entries, OTHER in self.recorder.entries), (True, False))
         self.assertEqual(self.rows()[-1][:3], (90, history.ORIGIN_EVENT, 50))
-        self.assertIn((80, history.ORIGIN_GAP, None), [row[:3] for row in self.rows()])
+        with self.db() as db:
+            gone = db.execute("select readings.at - ?, readings.origin, readings.percent from readings join mice on mice.id = readings.mouseId where mice.key = ? order by readings.at, readings.seq", (START, OTHER)).fetchall()
+        self.assertEqual(gone, [(50, history.ORIGIN_EVENT, 70), (80, history.ORIGIN_GAP, None)])
 
     def removeFromBothSources(self, order):
         # UPower's reading is older than HID++'s, so it never takes the key, and the gap waits to save
@@ -3842,6 +3844,9 @@ class RecorderTests(RecorderCase):
                 self.assertEqual(self.rows()[-1][:2], (80, history.ORIGIN_GAP))
             elif (step == history.SOURCE_UPOWER):
                 self.recorder.addMarker(KEY, history.ORIGIN_GAP, source=history.SOURCE_UPOWER)
+                self.recorder.forget(KEY, history.SOURCE_UPOWER)
+            elif (step == "upowerWithNoGap"):
+                # with no marker to admit, only forget's own cleanup can drop the entry
                 self.recorder.forget(KEY, history.SOURCE_UPOWER)
             else:
                 self.recorder.forget(KEY)
@@ -3858,6 +3863,9 @@ class RecorderTests(RecorderCase):
 
     def testAMouseRemovedFromUPowerFirstGoesOnceItsQueueSaves(self):
         self.removeFromBothSources([history.SOURCE_UPOWER, history.SOURCE_HIDPP, "save"])
+
+    def testAMouseRemovedFromUPowerWithNoGapAfterItsQueueSavesGoes(self):
+        self.removeFromBothSources([history.SOURCE_HIDPP, "save", "upowerWithNoGap"])
 
     def testAStopSavesTheQueueOnceTheHistoryTakesSavesAgain(self):
         self.upower(0, 50)
