@@ -438,8 +438,9 @@ class Store:
                 self.db.execute("pragma user_version = " + str(SCHEMA_VERSION))
         self.opened += 1
         self.caughtUp = False
-        self.sessionSource = False
-        self.trackPercents = False
+        # a catch up that can't save leaves the history readable, and the columns an earlier open added still scope what it reads
+        self.sessionSource = self.hasColumn("sessions", "source")
+        self.trackPercents = self.hasColumn("tracks", "percents")
         if (self.catchUp()):
             self.addColumns()
         if (fullCheck):
@@ -2373,7 +2374,8 @@ def readSummary(db, entry, key, now, sessionSource=False):
     summary["open"] = openSummary(db, mouseId)
     # sessions are numbered in the order they were saved, which their dates lose once a reboot sets the clock back behind them, and the wear checks compare the first sessions with the newest
     # the wear check compares sessions of the source reading the mouse now, so a switch can't set one source's pace against the other's, and a session saved with no source yet counts as that source
-    scope = ""
+    # a history without the column can't tell the two sources' sessions apart, so its wear check waits for the open that adds it
+    scope = " and 0"
     scopeArgs = ()
     if (sessionSource):
         scope = " and steps.session in (select id from sessions where mouseId = ? and (source = ? or source is null))"
@@ -2381,10 +2383,8 @@ def readSummary(db, entry, key, now, sessionSource=False):
     drops = db.execute("select session, fromPercent, minutesPerPercent from steps where mouseId = ? and kind = 0 and unbroken = 1 and fromPercent <= 80 and toPercent >= 20" + scope + " order by session, at, seq", (mouseId,) + scopeArgs).fetchall()
     sizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0 order by at desc, seq desc limit ?", (mouseId, LARGE_STEP_COUNT))]
     largeSteps = len(sizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in sizes)
-    wearLargeSteps = largeSteps
-    if (sessionSource):
-        wearSizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0" + scope + " order by at desc, seq desc limit ?", (mouseId,) + scopeArgs + (LARGE_STEP_COUNT,))]
-        wearLargeSteps = len(wearSizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in wearSizes)
+    wearSizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0" + scope + " order by at desc, seq desc limit ?", (mouseId,) + scopeArgs + (LARGE_STEP_COUNT,))]
+    wearLargeSteps = len(wearSizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in wearSizes)
     # the chart's estimates and the Health card's step size lines are about the mouse's own steps, whichever source saw them
     summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": largeSteps}
     rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80" + scope + " order by steps.session, steps.at, steps.seq", (mouseId,) + scopeArgs).fetchall()

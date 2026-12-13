@@ -4791,6 +4791,34 @@ class SummaryTests(RecorderCase):
         summary = self.recorder.summary(KEY)
         self.assertEqual(sum(entry.get("sessions", 0) for entry in summary["drain"]["buckets"]), 1)
 
+    def switchedAfterTwelveDischarges(self):
+        # twelve HID++ discharges and then UPower's reading, so a wear check that mixed the sources would have a HID++ baseline for UPower
+        self.discharges(12, lambda i: 10.0)
+        self.upower(15000, 65)
+        self.assertIsNone(self.recorder.summary(KEY)["drain"]["buckets"][0]["earlyFirst"])
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+
+    def testALockedOpenKeepsTheWearCheckToTheSavedSource(self):
+        self.switchedAfterTwelveDischarges()
+        with self.locked():
+            summary = self.recorder.summary(KEY)
+        self.assertFalse(self.recorder.store.canSave())
+        self.assertEqual(summary["source"], "upower")
+        self.assertIsNone(summary["drain"]["buckets"][0]["earlyFirst"])
+
+    def testAHistoryWithoutTheSourceColumnHoldsBackTheWearCheck(self):
+        self.switchedAfterTwelveDischarges()
+        with self.db() as db:
+            db.execute("alter table sessions drop column source")
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+            summary = self.recorder.summary(KEY)
+        self.assertFalse(self.recorder.store.sessionSource)
+        self.assertEqual(summary["source"], "upower")
+        self.assertEqual(sum(entry["sessions"] for entry in summary["drain"]["buckets"]), 0)
+        # the chart's figures are the mouse's own whichever source saw them, so they stay
+        self.assertTrue(summary["monthly"])
+
     def testTheRisesBehindTheChargeFiguresComeFromTheSavedSource(self):
         charge = self.addSession(history.CHARGE, 0, 900, 20, 80, source="upower")
         for j in range(3):
