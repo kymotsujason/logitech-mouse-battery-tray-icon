@@ -14,6 +14,7 @@ from PyQt6.QtGui import QColor, QFocusEvent, QIcon, QImage, QImageReader, QPalet
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
+import charts
 import glass
 import health
 import hidpp
@@ -685,6 +686,26 @@ class WindowTests(WindowCase):
         self.watcher.levelAnswers[("02bc524c", "day")] = (levelsReply("02bc524c", "day"), None)
         window.pickRange("day")
         self.assertEqual(window.levelChart.estimated, set())
+
+    def testARangeWhoseReadingsEndInAGapSaysItHasReadings(self):
+        summary = reply("02bc524c")
+        summary["recent"] = [[NOW - 7200, None, None, None, False], [NOW, None, None, None, False]]
+        summary["recentReadings"] = True
+        self.watcher.answers["02bc524c"] = (summary, None)
+        window = self.opened(entry())
+        self.assertEqual(window.levelChart.summary(), charts.RANGE_UNKNOWN["week"])
+        month = levelsReply("02bc524c", "month")
+        month["slots"] = [[NOW - (59 - index) * 12 * 60 * 60, None, None, None, False] for index in range(60)]
+        month["readings"] = True
+        self.watcher.levelAnswers[("02bc524c", "month")] = (month, None)
+        window.pickRange("month")
+        self.assertEqual(window.levelChart.summary(), charts.RANGE_UNKNOWN["month"])
+        # a service from before the field sends none
+        day = levelsReply("02bc524c", "day")
+        day["slots"] = [[NOW - (47 - index) * 30 * 60, None, None, None, False] for index in range(48)]
+        self.watcher.levelAnswers[("02bc524c", "day")] = (day, None)
+        window.pickRange("day")
+        self.assertEqual(window.levelChart.summary(), charts.RANGE_EMPTY["day"])
 
     def testARangeErrorThatLandsWhileClosedLeavesTheNextOpenItsTry(self):
         window = self.opened(entry())

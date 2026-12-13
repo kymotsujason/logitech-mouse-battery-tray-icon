@@ -1244,6 +1244,7 @@ class HistoryWindow(QWidget):
         # each mouse's slots per range, dropped with its history reply, since a new reply means new readings
         self.levels = {}
         self.levelEstimates = {}
+        self.levelReadings = {}
         # the ranges asked for since each mouse's last history reply, while older slots stay drawn until their new answer
         self.freshLevels = set()
         self.levelErrors = {}
@@ -1534,6 +1535,7 @@ class HistoryWindow(QWidget):
             self.levels.setdefault(key, {})[rangeName] = levels["slots"]
             # a service from before estimates sends none
             self.levelEstimates[(key, rangeName)] = levels.get("estimated") if isinstance(levels.get("estimated"), list) else []
+            self.levelReadings[(key, rangeName)] = levels.get("readings") is True
             self.freshLevels.add((key, rangeName))
             self.levelErrors.pop((key, rangeName), None)
             self.levelReloadFailed.discard((key, rangeName))
@@ -1560,6 +1562,7 @@ class HistoryWindow(QWidget):
         if (key is None):
             self.levels.clear()
             self.levelEstimates.clear()
+            self.levelReadings.clear()
             self.freshLevels.clear()
             self.levelErrors.clear()
             self.pendingLevels.clear()
@@ -1877,7 +1880,7 @@ class HistoryWindow(QWidget):
                 growMs = self.crossfadeLevelChart()
             self.loadingTimer.stop()
             estimated = summary.get("recentEstimated") if isinstance(summary.get("recentEstimated"), list) else []
-            self.levelChart.setSlots(summary.get("recent") or [], voltage, rangeName, rough=rough, growMs=growMs, estimated=estimated)
+            self.levelChart.setSlots(summary.get("recent") or [], voltage, rangeName, rough=rough, growMs=growMs, estimated=estimated, readings=summary.get("recentReadings") is True)
             self.levelChartKey = key
             return
         slots = self.levels.get(key, {}).get(rangeName)
@@ -1888,7 +1891,7 @@ class HistoryWindow(QWidget):
                 growMs = self.crossfadeLevelChart()
             self.loadingTimer.stop()
             self.loadingShown = None
-            self.levelChart.setSlots(slots, voltage, rangeName, rough=rough, growMs=growMs, estimated=self.levelEstimates.get((key, rangeName), []))
+            self.levelChart.setSlots(slots, voltage, rangeName, rough=rough, growMs=growMs, estimated=self.levelEstimates.get((key, rangeName), []), readings=self.levelReadings.get((key, rangeName), False))
             self.levelChartKey = key
         elif (error in RESTART_LEVEL_ERRORS):
             self.loadingTimer.stop()

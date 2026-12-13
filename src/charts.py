@@ -12,6 +12,8 @@ import mice
 
 RANGE_TITLES = {"day": "Battery Level, Last 24 Hours", "week": "Battery Level, Last 7 Days", "month": "Battery Level, Last 30 Days", "halfYear": "Battery Level, Last 6 Months", "year": "Battery Level, Last Year", "all": "Battery Level, All Time"}
 RANGE_EMPTY = {"day": "No readings in the last 24 hours", "week": "No readings in the last 7 days", "month": "No readings in the last 30 days", "halfYear": "No readings in the last 6 months", "year": "No readings in the last year", "all": "No readings yet"}
+# a bar is the level at its slot's end, so a range whose readings each end in a gap has readings but no bar
+RANGE_UNKNOWN = {"day": "No level known in the last 24 hours, since the readings end in a gap", "week": "No level known in the last 7 days, since the readings end in a gap", "month": "No level known in the last 30 days, since the readings end in a gap", "halfYear": "No level known in the last 6 months, since the readings end in a gap", "year": "No level known in the last year, since the readings end in a gap", "all": "No level known yet, since the readings end in a gap"}
 # the same slot lengths as history.LEVEL_RANGES, where None is a calendar month
 RANGE_SECONDS = {"day": 30 * 60, "week": 2 * 60 * 60, "month": 12 * 60 * 60, "halfYear": 7 * 24 * 60 * 60, "year": 7 * 24 * 60 * 60, "all": None}
 SPAN_RANGES = ("halfYear", "year", "all")
@@ -152,6 +154,7 @@ class LevelChart(Chart):
         self.rough = False
         self.rangeName = "week"
         self.message = None
+        self.readings = False
         self.hover = None
         self.morphMs = 0
         self.fromRects = None
@@ -178,7 +181,7 @@ class LevelChart(Chart):
         p = self.morphProgress
         return QRectF(start.x() + (target.x() - start.x()) * p, start.y() + (target.y() - start.y()) * p, start.width() + (target.width() - start.width()) * p, start.height() + (target.height() - start.height()) * p)
 
-    def setSlots(self, slots, voltage=False, rangeName="week", message=None, rough=False, growMs=0, estimated=()):
+    def setSlots(self, slots, voltage=False, rangeName="week", message=None, rough=False, growMs=0, estimated=(), readings=False):
         estimated = {index for index in estimated if isinstance(index, int) and 0 <= index < len(slots)}
         # every state change sets the slots again, so the bar under the pointer keeps its readout until the range changes, a message takes the bars' place, or the bar is gone
         if (rangeName != self.rangeName or message is not None or (self.hover is not None and self.hover >= len(slots))):
@@ -186,6 +189,8 @@ class LevelChart(Chart):
         if (self.isVisible() and rangeName == self.rangeName and message is None and self.message is None and slots == self.slots and voltage == self.voltage and rough == self.rough):
             # nothing else changed, so a morph still running carries on
             self.estimated = estimated
+            self.readings = readings
+            self.describe()
             self.update()
             return
         # every slot edge follows the reply's own moment, so once they've moved half a slot each bar would morph towards its neighbor's old height
@@ -204,6 +209,8 @@ class LevelChart(Chart):
         self.setAccessibleName(self.title)
         # message stands in for the bars while a range loads or can't be read
         self.message = message
+        # whether the range holds readings when no bar is known, which a service from before it doesn't say
+        self.readings = readings
         self.describe()
         self.fromRects = rects
         self.morphProgress = 0.0 if (morphs or grows) else 1.0
@@ -217,7 +224,9 @@ class LevelChart(Chart):
         return self.rangeName in SPAN_RANGES or (self.rangeName == "month" and bool(self.slots) and len(self.slots[0]) == 4)
 
     def emptyText(self):
-        return self.message or RANGE_EMPTY[self.rangeName]
+        if (self.message):
+            return self.message
+        return RANGE_UNKNOWN[self.rangeName] if self.readings else RANGE_EMPTY[self.rangeName]
 
     def summary(self):
         shown = [index for index, slot in enumerate(self.slots) if self.values(slot)]

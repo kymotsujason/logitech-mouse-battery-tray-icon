@@ -4862,6 +4862,24 @@ class MonthPeakTests(RecorderCase):
         self.assertEqual(self.sessions()[1][4], 90)
         self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [90, None, None, True])
 
+    def testARangeWhoseReadingsEndInAGapSaysItHasReadings(self):
+        self.event(0, 60)
+        self.event(10800, 55)
+        self.marker(14400, history.ORIGIN_GAP)
+        levels = self.recorder.levels(KEY, "month")
+        # the half day's level at its end is unknown, so its slot stays empty
+        self.assertEqual([slot for slot in levels["slots"] if slot[1:4] != [None, None, None]], [])
+        self.assertTrue(levels["readings"])
+        self.assertTrue(self.recorder.levels(KEY, "day")["readings"])
+        self.assertTrue(self.recorder.summary(KEY)["recentReadings"])
+
+    def testARangeWithNoReadingsSaysSo(self):
+        self.event(0, 60)
+        self.marker(600, history.ORIGIN_GAP)
+        self.at(31 * 24 * 60 * 60)
+        self.assertFalse(self.recorder.levels(KEY, "month")["readings"])
+        self.assertFalse(self.recorder.summary(KEY)["recentReadings"])
+
     def testAChargeEndedByAFullReportPeaksAtThatReport(self):
         self.event(0, 90, hidpp.CHARGING_CHARGING, 2)
         self.event(600, 95, hidpp.CHARGING_CHARGING, 2)

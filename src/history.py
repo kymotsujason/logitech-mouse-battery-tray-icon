@@ -2423,7 +2423,7 @@ def bucketEntry(bucket, figures):
 
 
 def emptyHistory(key):
-    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False, "wearLargeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "chargeProfile": []}
+    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False, "wearLargeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "recentReadings": False, "chargeProfile": []}
 
 
 def readSummary(db, entry, key, now, sessionSource=False):
@@ -2489,6 +2489,7 @@ def readSummary(db, entry, key, now, sessionSource=False):
     sessions = db.execute("select " + ", ".join(SESSION_COLUMNS) + " from sessions where mouseId = ? and startAt >= ? order by startAt desc, id desc limit ?", (mouseId, int(now) - SESSION_DAYS * 24 * 60 * 60, SESSION_LIMIT)).fetchall()
     summary["sessions"] = [list(row) for row in reversed(sessions)]
     summary["recent"], summary["recentEstimated"] = recentSlots(db, mouseId, int(now), coarse=isCoarse(db, mouseId))
+    summary["recentReadings"] = readsInRange(db, mouseId, int(now) - SLOTS * SLOT_SECONDS, int(now))
     return summary
 
 
@@ -2698,6 +2699,7 @@ def readLevels(db, key, rangeName, now, sessionSource=False):
     if (rangeName not in SPAN_RANGES):
         # a month slot is half a day, long enough that a charge's level has mostly fallen back by its end
         levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse, peaks=rangeName == "month", sessionSource=sessionSource)
+        levels["readings"] = readsInRange(db, mouseId, now - count * seconds, now)
         return levels
     if (seconds is None):
         levels["slots"] = spanSlots(db, mouseId, monthEdges(firstSeen, now)[-count:])
@@ -2705,6 +2707,11 @@ def readLevels(db, key, rangeName, now, sessionSource=False):
         levels["slots"] = spanSlots(db, mouseId, [(now - (count - slot) * seconds, now - (count - slot - 1) * seconds) for slot in range(count)])
     levels["estimated"] = fillSpanGaps(levels["slots"])
     return levels
+
+
+def readsInRange(db, mouseId, start, end):
+    # every slot can be empty while the range holds readings, such as when each one is followed by a gap before its slot ends, so the chart doesn't say there were none
+    return db.execute("select 1 from readings where mouseId = ? and at >= ? and at <= ? and origin in (0, 1, 5) and " + VALUE_SQL + " is not null limit 1", (mouseId, start, end)).fetchone() is not None
 
 
 def blend(start, end, share):

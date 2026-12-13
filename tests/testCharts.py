@@ -484,6 +484,18 @@ class ChartDescriptionTests(ChartCase):
         chart.setSeries({"charger": []})
         self.assertEqual(chart.accessibleDescription(), charts.CHARGING_EMPTY)
 
+    def testALevelChartWithReadingsButNoKnownLevelSaysSo(self):
+        chart = self.make(charts.LevelChart())
+        # a shown chart given the same slots again takes its own early way out
+        chart.show()
+        empty = [[NOW, None, None, None, False]] * 60
+        chart.setSlots(empty, rangeName="month", readings=True)
+        self.assertEqual(chart.accessibleDescription(), charts.RANGE_UNKNOWN["month"])
+        chart.setSlots(empty, rangeName="month")
+        self.assertEqual(chart.accessibleDescription(), charts.RANGE_EMPTY["month"])
+        chart.setSlots(slots(percent=62), readings=True)
+        self.assertTrue(chart.accessibleDescription().endswith(", 62%"), chart.accessibleDescription())
+
 
 class EnglishNameTests(ChartCase):
     def namedStrftime(self, asked):
@@ -577,7 +589,7 @@ class RangeTableTests(unittest.TestCase):
     def testTheChartsTablesFollowTheServicesRanges(self):
         names = set(history.LEVEL_RANGES)
         self.assertEqual(charts.SPAN_RANGES, history.SPAN_RANGES)
-        for table in (charts.RANGE_TITLES, charts.RANGE_EMPTY, charts.LABEL_SPACING, charts.RANGE_SECONDS):
+        for table in (charts.RANGE_TITLES, charts.RANGE_EMPTY, charts.RANGE_UNKNOWN, charts.LABEL_SPACING, charts.RANGE_SECONDS):
             self.assertEqual(set(table), names)
         for name, (count, seconds) in history.LEVEL_RANGES.items():
             self.assertEqual(charts.RANGE_SECONDS[name], seconds, name)
