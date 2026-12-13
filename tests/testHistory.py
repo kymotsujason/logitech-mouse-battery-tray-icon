@@ -1196,6 +1196,28 @@ class SourceBoundaryTests(RecorderCase):
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
         self.assertEqual(len(self.sessions()), 1)
 
+    def testAFailedBackfillThenAHandoverKeepsEachSessionsOwnSource(self):
+        with self.failingStatement(sqlite3.OperationalError("database or disk is full"), "update sessions set source") as failed:
+            self.upower(0, 41)
+            self.event(600, 40)
+            self.restart()
+            self.assertTrue(self.recorder.available())
+        self.assertEqual(len(failed), 1)
+        with self.db() as db:
+            self.assertEqual(db.execute("select startPercent, source from sessions order by id").fetchall(), [(41, "upower"), (40, "hidpp")])
+
+    def testAFailedBackfillOnAnAddedColumnStillSavesTheSource(self):
+        self.assertTrue(self.recorder.available())
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        with self.failingStatement(sqlite3.OperationalError("database or disk is full"), "update sessions set source") as failed:
+            self.assertTrue(self.recorder.available())
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(self.recorder.store.sessionSource)
+        self.upower(0, 41)
+        with self.db() as db:
+            self.assertEqual(db.execute("select source from sessions").fetchall(), [("upower",)])
+
     def testAChargingCodeOnTheFirstRowStartsACharge(self):
         self.upower(0, 40)
         self.event(600, 41, charging=hidpp.CHARGING_CHARGING)

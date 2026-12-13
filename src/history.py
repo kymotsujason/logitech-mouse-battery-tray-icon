@@ -82,6 +82,8 @@ READING_ORIGINS = (ORIGIN_EVENT, ORIGIN_READ, ORIGIN_UPOWER)
 MARKER_ORIGINS = (ORIGIN_WAKE, ORIGIN_ASLEEP, ORIGIN_GAP)
 SOURCE_HIDPP = "hidpp"
 SOURCE_UPOWER = "upower"
+# the source of the newest reading saved in the second a session started, which is the reading that started it unless another session started in that second too
+SESSION_START_SOURCE = "(select case when readings.origin = " + str(ORIGIN_UPOWER) + " then '" + SOURCE_UPOWER + "' else '" + SOURCE_HIDPP + "' end from readings where readings.mouseId = sessions.mouseId and readings.at = sessions.startAt and readings.origin in (" + ", ".join(str(origin) for origin in READING_ORIGINS) + ") order by readings.seq desc limit 1)"
 EVENT_READING = "reading"
 EVENT_QUIET = "quiet"
 EVENT_MARKER = "marker"
@@ -480,15 +482,18 @@ class Store:
         return True
 
     def addColumns(self):
-        self.sessionSource = self.addColumn("sessions", "source", "text", "update sessions set source = (select source from mice where mice.id = sessions.mouseId) where source is null")
+        # a session's own readings name its source, while the mouse's saved source can have changed since, through a handover saved before the column was there
+        self.sessionSource = self.addColumn("sessions", "source", "text", "update sessions set source = coalesce(" + SESSION_START_SOURCE + ", (select source from mice where mice.id = sessions.mouseId)) where source is null")
         self.trackPercents = self.addColumn("tracks", "percents", "text")
 
     def addColumn(self, table, column, definition, backfill=None):
         # older releases name every column they write, so a new one comes without a new version, and the backfill runs at every open for the rows an older release inserted since
+        found = False
         try:
+            # the rollback of a failed add or backfill leaves the column as it was before, so a column an earlier open added is still written
+            found = self.hasColumn(table, column)
             with self.transaction():
-                columns = [row[1] for row in self.db.execute("pragma table_info(" + table + ")")]
-                if (column not in columns):
+                if (not self.hasColumn(table, column)):
                     self.db.execute("alter table " + table + " add column " + column + " " + definition)
                 if (backfill is not None):
                     self.db.execute(backfill)
@@ -496,8 +501,11 @@ class Store:
             if (isCorruption(error)):
                 raise
             self.say("Couldn't save to the history: " + describe(error), FAILED_SAVE)
-            return False
+            return found
         return True
+
+    def hasColumn(self, table, column):
+        return column in [row[1] for row in self.db.execute("pragma table_info(" + table + ")")]
 
     def rulesVersion(self):
         if (self.db.execute("select 1 from sqlite_master where type = 'table' and name = 'rules'").fetchone() is None):
