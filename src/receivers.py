@@ -134,17 +134,18 @@ class NodeWorker(threading.Thread):
             except queue.Empty:
                 return
             try:
-                self.post(self.runItem(item))
+                # stamped as the item ends, so a result the Qt thread gets after a later report still keeps its place before it
+                self.post(self.runItem(item) + (time.monotonic(),))
                 self.transientErrors = 0
             except OSError as error:
                 if (error.errno is None or error.errno in GONE_ERRNOS or self.transientErrors + 1 >= TRANSIENT_ERROR_LIMIT):
                     raise
                 self.transientErrors += 1
-                self.post(("failed", self, item, error))
+                self.post(("failed", self, item, error, time.monotonic()))
             except Exception:
                 # sys.excepthook never sees another thread's exceptions, so print it here and keep serving the node
                 printTraceback("Error running " + str(item[0]) + " on " + self.path + ":")
-                self.post(("failed", self, item))
+                self.post(("failed", self, item, None, time.monotonic()))
 
     def runItem(self, item):
         kind = item[0]
@@ -645,22 +646,22 @@ class ReceiverList(QObject):
             self.onReport(state, message[2], message[3])
         elif (kind == "searched"):
             self.noteRequestWorked(state.path, "search", None)
-            self.onSearched(state, message[2], message[3])
+            self.onSearched(state, message[2], message[3], finishedAt=message[4] if len(message) > 4 else None)
         elif (kind == "read"):
             self.noteRequestWorked(state.path, "read", message[2])
-            self.onRead(state, message[2], message[3], message[4], message[5] if len(message) > 5 else None)
+            self.onRead(state, message[2], message[3], message[4], message[5] if len(message) > 5 else None, finishedAt=message[6] if len(message) > 6 else None)
         elif (kind == "identified"):
             self.noteRequestWorked(state.path, "identify", message[2])
-            self.onIdentified(state, message[2], message[3], message[4])
+            self.onIdentified(state, message[2], message[3], message[4], finishedAt=message[5] if len(message) > 5 else None)
         elif (kind == "wakeFound"):
             self.noteRequestWorked(state.path, "wake", message[2])
             self.onWakeFound(state, message[2], message[3])
         elif (kind == "failed"):
-            self.onFailed(state, message[2], message[3] if len(message) > 3 else None)
+            self.onFailed(state, message[2], message[3] if len(message) > 3 else None, finishedAt=message[4] if len(message) > 4 else None)
         elif (kind == "lost"):
             self.onLost(state, message[2])
 
-    def onSearched(self, state, result, queuedAt):
+    def onSearched(self, state, result, queuedAt, finishedAt=None):
         try:
             followUp = state.followUp
             state.followUp = False
@@ -673,10 +674,14 @@ class ReceiverList(QObject):
                     self.removeMouse(mouse)
             state.skipped |= skipped
             for found in result.mice:
-                self.registerFound(state, found, queuedAt=queuedAt)
+                self.registerFound(state, found, queuedAt=queuedAt, finishedAt=finishedAt)
+            foundSlots = {found.slot for found in result.mice}
+            # a known slot that didn't answer its ping, answered it with an error, or couldn't be identified, whether or not the journal already said so
+            for mouse in list(self.mice):
+                if (mouse.nodePath == state.path and mouse.slot not in foundSlots and mouse.slot not in result.skipped):
+                    self.noteCantRead(mouse, queuedAt, finishedAt)
             retry = False
             if (state.retrySlots):
-                foundSlots = {found.slot for found in result.mice}
                 if (state.retrySlots - foundSlots - state.skipped):
                     retry = True
                 state.retrySlots.clear()
@@ -709,7 +714,7 @@ class ReceiverList(QObject):
         if (self.unresolvedSlots.pop((path, slot), None) is not None):
             printLine("Slot " + str(slot) + " on " + path + " was identified")
 
-    def onFailed(self, state, item, error=None):
+    def onFailed(self, state, item, error=None, finishedAt=None):
         if (error is not None):
             self.reportRequestFailed(state.path, item, error)
         kind = item[0]
@@ -732,7 +737,10 @@ class ReceiverList(QObject):
             self.settleRead(state, item[1])
         elif (kind == "identify"):
             self.settleIdentify(state, item[1])
+        queuedAt = item[3] if kind == "read" else item[2]
         mouse = self.findByNode(state.path, item[1])
+        if (mouse is not None):
+            self.noteCantRead(mouse, queuedAt, finishedAt)
         if (error is not None and mouse is not None):
             self.retryLater(mouse)
 
@@ -758,7 +766,7 @@ class ReceiverList(QObject):
         self.openRecovered(recovered)
         self.changed.emit()
 
-    def registerFound(self, state, found, linkUp=False, queuedAt=0.0):
+    def registerFound(self, state, found, linkUp=False, queuedAt=0.0, finishedAt=None):
         path = state.path
         self.noteIdentified(path, found.slot)
         key = found.unitId if found.unitId else path + "#" + str(found.slot)
@@ -799,7 +807,8 @@ class ReceiverList(QObject):
         if (isNew or moved or linkUp):
             self.recorder.addMarker(key, history.ORIGIN_GAP, pathKey=mouse.pathKey)
         reading = found.reading
-        arrived = found.readAt
+        # an identify that ran out of budget during its battery read has no read time of its own
+        arrived = found.readAt if found.readAt is not None else finishedAt
         if (found.outcome == hidpp.ANSWER and found.readAt is not None and mouse.batteryEventAt is not None and mouse.batteryEventAt > found.readAt and mouse.reading is not None):
             # a battery event the worker read after this reading has already reached the mouse, so the older reading doesn't replace it
             reading = mouse.reading
@@ -841,7 +850,7 @@ class ReceiverList(QObject):
             mouse.errorReported = False
             printLine("Mouse " + mouse.key + " answers its battery read again")
         if (reading is None):
-            self.markAsleep(mouse)
+            self.markAsleep(mouse, arrived=arrived)
             return
         if (woke or mouse.asleep or mouse.reading is None):
             mouse.wokeAt = now
@@ -878,15 +887,26 @@ class ReceiverList(QObject):
             if (mouse.errorRetries < ERROR_RETRY_LIMIT):
                 mouse.errorRetries += 1
                 self.retryLater(mouse)
-            elif (not mouse.errorReported):
+                return
+            self.noteCantRead(mouse, queuedAt, arrived)
+            if (not mouse.errorReported):
                 mouse.errorReported = True
                 code = "" if errorCode is None else " 0x" + format(errorCode, "02x")
                 printLine("Mouse " + mouse.key + " on " + str(mouse.nodePath) + " slot " + str(mouse.slot) + " keeps answering its battery read with error" + code + ", so it's read again at its next event or timed read")
-        elif (mouse.batteryEventAt is not None and mouse.batteryEventAt >= queuedAt):
+        elif (self.eventSince(mouse, queuedAt)):
             # a battery event that arrived while this request waited shows the mouse is awake, so it wins over the timeout
             return
         else:
-            self.applyReading(mouse, None)
+            self.applyReading(mouse, None, arrived=arrived)
+
+    def eventSince(self, mouse, queuedAt):
+        return mouse.batteryEventAt is not None and mouse.batteryEventAt >= queuedAt
+
+    def noteCantRead(self, mouse, queuedAt, arrived):
+        # HID++ lost the mouse without a marker, unless a battery event since the request was queued shows it still reads
+        if (self.eventSince(mouse, queuedAt)):
+            return
+        self.recorder.cantRead(mouse.key, pathKey=mouse.pathKey, arrived=arrived)
 
     def readMouse(self, mouse):
         state = self.nodes.get(mouse.nodePath)
@@ -951,13 +971,13 @@ class ReceiverList(QObject):
             if (mouse.nodePath is not None):
                 self.readMouse(mouse)
 
-    def onRead(self, state, slot, result, queuedAt, errorCode=None):
+    def onRead(self, state, slot, result, queuedAt, errorCode=None, finishedAt=None):
         self.settleRead(state, slot)
         mouse = self.findByNode(state.path, slot)
         if (mouse is None):
             return
         outcome, reading = result
-        self.applyOutcome(mouse, outcome, reading, queuedAt, errorCode=errorCode)
+        self.applyOutcome(mouse, outcome, reading, queuedAt, arrived=finishedAt, errorCode=errorCode)
         self.changed.emit()
 
     def requestIdentify(self, state, slot):
@@ -992,12 +1012,12 @@ class ReceiverList(QObject):
             state.identifyAgain.discard(slot)
             self.requestIdentify(state, slot)
 
-    def onIdentified(self, state, slot, outcome, queuedAt):
+    def onIdentified(self, state, slot, outcome, queuedAt, finishedAt=None):
         again = slot in state.identifyAgain
         self.settleIdentify(state, slot)
         result, found = outcome
         if (result == hidpp.FOUND):
-            self.registerFound(state, found, linkUp=True, queuedAt=queuedAt)
+            self.registerFound(state, found, linkUp=True, queuedAt=queuedAt, finishedAt=finishedAt)
         elif (result == hidpp.SKIP and not again):
             # a notice that came in during this identify already asked for another one, which decides the slot instead
             mouse = self.findByNode(state.path, slot)
@@ -1009,6 +1029,7 @@ class ReceiverList(QObject):
             mouse = self.findByNode(state.path, slot)
             # the slot announced itself but didn't finish answering, so its known mouse is read once more after a wait instead of staying asleep until the timed read
             if (mouse is not None):
+                self.noteCantRead(mouse, queuedAt, finishedAt)
                 self.retryLater(mouse)
         self.changed.emit()
 
@@ -1064,7 +1085,6 @@ class ReceiverList(QObject):
         self.requestSearch(state.path)
 
     def onMouseReport(self, state, mouse, report, receivedAt):
-        mouse.errorRetries = 0
         kind, reading = hidpp.parseEvent(report, mouse.feature, mouse.wakeIndex)
         before = (mouse.reading, mouse.asleep, mouse.lastRead, mouse.wokeAt)
         if (kind == hidpp.EVENT_BATTERY):
@@ -1074,6 +1094,8 @@ class ReceiverList(QObject):
             self.lookUpWake(state, mouse)
         elif (kind == hidpp.EVENT_LINK_DOWN):
             self.markAsleep(mouse, arrived=receivedAt)
+            # an asleep mouse saves no second marker, while HID++'s quiet time still moves to each link down
+            self.recorder.cantRead(mouse.key, pathKey=mouse.pathKey, arrived=receivedAt)
         elif (kind == hidpp.EVENT_LINK_UP):
             self.markWake(mouse, arrived=receivedAt)
             self.requestIdentify(state, mouse.slot)

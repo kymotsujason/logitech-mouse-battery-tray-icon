@@ -73,10 +73,20 @@ class WorkerTests(unittest.TestCase):
     def testQueuedWorkRunsWhileTheDeviceIsSilent(self):
         self.startWorker(mouseHandler())
         time.sleep(0.2)
+        before = time.monotonic()
         self.worker.queueWork(("read", 1, FEATURE, 0.0))
         message = nextMessage(self.messages, "read")
         self.assertIs(message[1], self.worker)
-        self.assertEqual(message[2:], (1, (hidpp.ANSWER, hidpp.BatteryReading(81, 0, power=0)), 0.0, None))
+        self.assertEqual(message[2:6], (1, (hidpp.ANSWER, hidpp.BatteryReading(81, 0, power=0)), 0.0, None))
+        self.assertGreaterEqual(message[6], before)
+
+    def testAReadResultCarriesTheWorkersFinishTime(self):
+        self.startWorker(mouseHandler())
+        before = time.monotonic()
+        self.worker.queueWork(("read", 1, FEATURE, 0.0))
+        message = nextMessage(self.messages, "read")
+        self.assertEqual(message[2:6], (1, (hidpp.ANSWER, hidpp.BatteryReading(81, 0, power=0)), 0.0, None))
+        self.assertGreaterEqual(message[6], before)
 
     def testSearchResultIsPosted(self):
         self.startWorker(mouseHandler())
@@ -108,8 +118,11 @@ class WorkerTests(unittest.TestCase):
     def testExceptionInAWorkItemKeepsTheThreadRunning(self):
         self.startWorker(mouseHandler())
         with mock.patch.object(receivers.traceback, "print_exc") as printed, mock.patch.object(sys, "stderr", io.StringIO()):
+            before = time.monotonic()
             self.worker.queueWork(("bogus",))
-            self.assertEqual(nextMessage(self.messages, "failed"), ("failed", self.worker, ("bogus",)))
+            message = nextMessage(self.messages, "failed")
+        self.assertEqual(message[:4], ("failed", self.worker, ("bogus",), None))
+        self.assertGreaterEqual(message[4], before)
         self.assertTrue(printed.called)
         self.worker.queueWork(("read", 1, FEATURE, 0.0))
         self.assertIsNotNone(nextMessage(self.messages, "read"))
@@ -143,9 +156,11 @@ class WorkerTests(unittest.TestCase):
     def testAWriteTurnedAwayFailsOnlyItsItem(self):
         self.startWorker(mouseHandler())
         self.failWrites(1, errno.ETIMEDOUT)
+        before = time.monotonic()
         self.worker.queueWork(("read", 1, FEATURE, 0.0))
         message = nextMessage(self.messages, "failed")
         self.assertEqual((message[2], message[3].errno), (("read", 1, FEATURE, 0.0), errno.ETIMEDOUT))
+        self.assertGreaterEqual(message[4], before)
         self.worker.queueWork(("read", 1, FEATURE, 0.0))
         self.assertEqual(nextMessage(self.messages, "read")[3], (hidpp.ANSWER, hidpp.BatteryReading(81, 0, power=0)))
 
@@ -1947,6 +1962,138 @@ class ReceiverListTests(unittest.TestCase):
             self.mice.registerFound(state, found)
         self.assertEqual((mouse.nodePath, mouse.errorRetries), (CABLE, 1))
         retryLater.assert_called_once_with(mouse)
+
+    def startWithCantRead(self):
+        receiver = self.nodes.add(RECEIVER, mouseHandler())
+        self.mice.start()
+        self.assertTrue(waitUntil(lambda: self.keys() == ["02bc524c"] and not self.mice.isBusy()))
+        cantRead = mock.Mock(wraps=self.mice.recorder.cantRead)
+        patch = mock.patch.object(self.mice.recorder, "cantRead", cantRead)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return receiver, self.mice.nodes[RECEIVER].worker, cantRead
+
+    def wrapRecorder(self, name):
+        wrapped = mock.Mock(wraps=getattr(self.mice.recorder, name))
+        patch = mock.patch.object(self.mice.recorder, name, wrapped)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return wrapped
+
+    def testAReadThatKeepsAnsweringWithAnErrorCallsCantReadEachTime(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        mouse = self.mouse()
+        mouse.errorRetries = receivers.ERROR_RETRY_LIMIT
+        first = time.monotonic()
+        self.mice.onMessage(("read", worker, 1, (hidpp.ERROR, None), first - 1, 0x05, first))
+        # a report that isn't a battery report, which used to give the mouse its quick retries back
+        self.mice.onMessage(("report", worker, OTHER_REPORT, first + 1))
+        self.mice.onMessage(("read", worker, 1, (hidpp.ERROR, None), first + 1, 0x05, first + 2))
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=first), mock.call("02bc524c", pathKey=False, arrived=first + 2)])
+        self.assertEqual(self.errors.getvalue().count("keeps answering"), 1)
+        self.assertFalse(mouse.wakeTimer is not None and mouse.wakeTimer.isActive())
+
+    def testAnUnknownIdentifyCallsCantRead(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        finishedAt = time.monotonic()
+        self.mice.onMessage(("identified", worker, 1, (hidpp.UNKNOWN, "the device type request got no answer in time"), finishedAt - 1, finishedAt))
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=finishedAt)])
+        self.assertTrue(self.mouse().wakeTimer.isActive())
+
+    def testASearchThatLeavesAKnownSlotOutCallsCantRead(self):
+        def pingError(request):
+            if (request[1] == 1 and request[2] == 0 and (request[3] >> 4) == 1):
+                return [deviceError(request)]
+            return []
+
+        receiver, worker, cantRead = self.startWithCantRead()
+        searched = []
+        self.mice.message.connect(lambda message: searched.append(message) if message[0] == "searched" else None)
+        # a ping that times out, then one that answers with an error other than busy
+        for handler in (silent, pingError):
+            receiver.handler = handler
+            count = len(searched)
+            self.mice.requestSearch(RECEIVER)
+            self.assertTrue(waitUntil(lambda: len(searched) > count and not self.mice.isBusy()))
+        self.assertEqual(len(searched), 2)
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=message[4]) for message in searched])
+        self.assertEqual(self.keys(), ["02bc524c"])
+
+    def testAnUnresolvedSlotCallsCantReadEvenAfterItsJournalLine(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        state = self.mice.nodes[RECEIVER]
+        result = hidpp.SearchResult((), frozenset(), frozenset({1}), ((1, "the device type request answered with error 0x05"),))
+        first = time.monotonic()
+        for finishedAt in (first, first + 1):
+            # each is a follow up search, the one that reports a slot it still couldn't identify
+            state.followUp = True
+            self.mice.onMessage(("searched", worker, result, first - 1, finishedAt))
+        state.retryTimer.stop()
+        self.assertEqual(self.errors.getvalue().count("still couldn't be identified"), 1)
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=first), mock.call("02bc524c", pathKey=False, arrived=first + 1)])
+
+    def testAFailedRequestCallsCantRead(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        first = time.monotonic()
+        self.mice.onMessage(("failed", worker, ("read", 1, FEATURE, first - 1), OSError(errno.ETIMEDOUT, "Connection timed out"), first))
+        # an identify that raised something other than an OSError
+        self.mice.onMessage(("failed", worker, ("identify", 1, first - 1), None, first + 1))
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=first), mock.call("02bc524c", pathKey=False, arrived=first + 1)])
+
+    def testABatteryEventAfterTheQueueSkipsCantRead(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        mouse = self.mouse()
+        routes = {
+            "error": lambda queuedAt: ("read", worker, 1, (hidpp.ERROR, None), queuedAt, 0x05, queuedAt + 1),
+            "unknown": lambda queuedAt: ("identified", worker, 1, (hidpp.UNKNOWN, "the device type request got no answer in time"), queuedAt, queuedAt + 1),
+            "search": lambda queuedAt: ("searched", worker, hidpp.SearchResult((), frozenset(), frozenset()), queuedAt, queuedAt + 1),
+            "failed": lambda queuedAt: ("failed", worker, ("read", 1, FEATURE, queuedAt), OSError(errno.ETIMEDOUT, "Connection timed out"), queuedAt + 1),
+        }
+        for name, route in routes.items():
+            with self.subTest(name):
+                queuedAt = time.monotonic()
+                # a battery event from before the request was queued doesn't stand for it
+                mouse.errorRetries = receivers.ERROR_RETRY_LIMIT
+                mouse.batteryEventAt = queuedAt - 1
+                cantRead.reset_mock()
+                self.mice.onMessage(route(queuedAt))
+                self.assertEqual(cantRead.call_count, 1)
+                mouse.errorRetries = receivers.ERROR_RETRY_LIMIT
+                mouse.batteryEventAt = queuedAt
+                cantRead.reset_mock()
+                self.mice.onMessage(route(queuedAt))
+                cantRead.assert_not_called()
+        self.mice.nodes[RECEIVER].retryTimer.stop()
+
+    def testEveryLinkDownCallsCantRead(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        addMarker = self.wrapRecorder("addMarker")
+        first = time.monotonic()
+        # the second comes while the mouse is already marked asleep
+        for receivedAt in (first, first + 1):
+            self.mice.onMessage(("report", worker, LINK_DOWN, receivedAt))
+        self.assertTrue(self.mouse().asleep)
+        self.assertEqual([call.args[1] for call in addMarker.call_args_list], [history.ORIGIN_ASLEEP])
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=first), mock.call("02bc524c", pathKey=False, arrived=first + 1)])
+
+    def testAReadResultReachesTheHistoryAtItsFinishTime(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        addReading = self.wrapRecorder("addReading")
+        addMarker = self.wrapRecorder("addMarker")
+        first = time.monotonic()
+        self.mice.onMessage(("read", worker, 1, (hidpp.ANSWER, hidpp.BatteryReading(70, 0)), first - 1, None, first))
+        self.mice.onMessage(("read", worker, 1, (hidpp.TIMEOUT, None), first + 1, None, first + 2))
+        self.assertEqual([call.kwargs["arrived"] for call in addReading.call_args_list], [first])
+        self.assertEqual([(call.args[1], call.kwargs["arrived"]) for call in addMarker.call_args_list], [(history.ORIGIN_ASLEEP, first + 2)])
+
+    def testAnIdentifyWithNoReadTimeUsesItsFinishTime(self):
+        receiver, worker, cantRead = self.startWithCantRead()
+        self.mouse().errorRetries = receivers.ERROR_RETRY_LIMIT
+        # an identify that ran out of budget during its battery read keeps the mouse with no reading and no read time
+        found = hidpp.FoundMouse(slot=1, unitId="02bc524c", name=NAME.decode(), feature=FEATURE, reading=None, outcome=hidpp.ERROR)
+        finishedAt = time.monotonic()
+        self.mice.onMessage(("identified", worker, 1, (hidpp.FOUND, found), finishedAt - 1, finishedAt))
+        self.assertEqual(cantRead.call_args_list, [mock.call("02bc524c", pathKey=False, arrived=finishedAt)])
 
 
 WIRELESS_FEATURES = {0x0003: 3, 0x0005: 2, 0x1004: 5, 0x1D4B: 23}

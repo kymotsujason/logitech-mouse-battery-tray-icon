@@ -1739,6 +1739,9 @@ class Recorder(QObject):
         entry = self.entries.get(key)
         if (pathKey or (entry is not None and not entry.persist)):
             return
+        # a key neither source holds has nothing to hand over, and nothing would drop the state a quiet time made for it
+        if (entry is None and key not in self.sources):
+            return
         self.noteQuiet(key, SOURCE_HIDPP, self.monotonic() if arrived is None else arrived)
         if (entry is not None and entry.source == SOURCE_HIDPP and self.afterQuiet(entry)):
             self.schedule()

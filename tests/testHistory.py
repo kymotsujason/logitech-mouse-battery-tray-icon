@@ -1407,6 +1407,11 @@ class OwnershipTests(RecorderCase):
         self.assertEqual((self.source(), self.source(OTHER)), ("upower", "hidpp"))
         self.assertEqual(self.recorder.entries[OTHER].source, history.SOURCE_HIDPP)
 
+    def testTheCantReadCallForAKeyNobodyHasLeavesNoState(self):
+        self.assertTrue(self.recorder.available())
+        self.recorder.cantRead(KEY)
+        self.assertEqual((self.recorder.sources, self.recorder.entries), ({}, {}))
+
     def testAPathKeyNeverEntersTheMap(self):
         self.assertTrue(self.recorder.available())
         self.recorder.addReading("/org/freedesktop/UPower/devices/mouse_0", battery(70), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, pathKey=True, at=START)
