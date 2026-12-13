@@ -1553,6 +1553,11 @@ class OwnerFlagTests(RecorderCase):
         self.assertEqual(self.errors.getvalue(), "Mouse " + shown + "'s history now comes from upower instead of hidpp\n")
         self.event(800, 49, key=key)
         self.assertEqual(self.errors.getvalue().splitlines()[1:], ["Mouse " + shown + "'s history now comes from hidpp instead of upower"])
+        # a switch the same way as an earlier one in this run still gets its own line
+        self.upower(900, 47, key=key)
+        self.asleep(1000, key=key)
+        self.at(1010)
+        self.assertEqual(self.errors.getvalue().splitlines(), ["Mouse " + shown + "'s history now comes from " + new + " instead of " + old for new, old in (("upower", "hidpp"), ("hidpp", "upower"), ("upower", "hidpp"))])
 
 
 class ClockStepTests(RecorderCase):

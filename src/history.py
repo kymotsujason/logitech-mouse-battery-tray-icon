@@ -2131,7 +2131,8 @@ class Recorder(QObject):
             entry.retryAt = None
             entry.track = track
             if (savesSource):
-                self.store.say("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
+                # each saved switch gets its line, while say would skip one that repeats an earlier switch in this run
+                printLine("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
                 entry.savedSource = entry.source
                 entry.savedWakeSupport = bool(savedFlag)
             if (entry.runTracked):
