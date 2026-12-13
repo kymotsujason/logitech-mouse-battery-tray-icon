@@ -485,14 +485,15 @@ class Store:
 
     def addColumns(self):
         # a session's own readings name its source, while the mouse's saved source can have changed since, through a handover saved before the column was there
-        self.sessionSource, sessionsDone = self.addColumn("sessions", "source", "text", "update sessions set source = coalesce(" + SESSION_START_SOURCE + ", (select source from mice where mice.id = sessions.mouseId)) where source is null")
-        self.trackPercents, tracksDone = self.addColumn("tracks", "percents", "text")
+        self.sessionSource, sessionsDone = self.addColumn("sessions", "source", "text", "update sessions set source = coalesce(" + SESSION_START_SOURCE + ", (select source from mice where mice.id = sessions.mouseId)) where source is null", self.sessionSource)
+        self.trackPercents, tracksDone = self.addColumn("tracks", "percents", "text", known=self.trackPercents)
         if (sessionsDone and tracksDone):
             self.works(FAILED_UPDATE, "The history is updated for this version")
 
-    def addColumn(self, table, column, definition, backfill=None):
+    def addColumn(self, table, column, definition, backfill=None, known=False):
         # older releases name every column they write, so a new one comes without a new version, and the backfill runs at every open for the rows an older release inserted since
-        found = False
+        # a column the open found is still there when a check here fails, so the failure can't turn it off
+        found = known
         try:
             # the rollback of a failed add or backfill leaves the column as it was before, so a column an earlier open added is still written
             found = self.hasColumn(table, column)

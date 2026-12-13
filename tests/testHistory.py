@@ -1335,6 +1335,46 @@ class SourceBoundaryTests(RecorderCase):
         # newestPercents would read 41 and 40, call the mouse fine, and infer a charge on the 5 point rise
         self.assertEqual([row[9] for row in self.sessions()], [0, 0])
 
+    def failColumnCheck(self, failing):
+        # the open checks each column once, then addColumn checks each twice, sessions first
+        store = self.recorder.store
+        real = store.hasColumn
+        calls = []
+
+        def hasColumn(table, column):
+            calls.append((table, column))
+            if (len(calls) == failing):
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(table, column)
+        store.hasColumn = hasColumn
+        return calls
+
+    def testAFailedCheckOfTheTrackPercentsColumnKeepsTheSavedPercents(self):
+        self.upower(0, 41)
+        self.event(600, 40)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        calls = self.failColumnCheck(5)
+        self.event(1800, 45)
+        self.assertEqual(calls[4], ("tracks", "percents"))
+        self.assertIn("Couldn't update the history for this version (disk I/O error)", self.errors.getvalue())
+        self.assertTrue(self.recorder.store.trackPercents)
+        with self.db() as db:
+            self.assertEqual(db.execute("select percents from tracks").fetchone(), ("[40, 45]",))
+        self.assertEqual([row[9] for row in self.sessions()], [0, 0])
+
+    def testAFailedCheckOfTheSessionSourceColumnKeepsSavingSources(self):
+        self.event(0, 50)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        calls = self.failColumnCheck(3)
+        self.upower(600, 48)
+        self.assertEqual(calls[2], ("sessions", "source"))
+        self.assertIn("Couldn't update the history for this version (disk I/O error)", self.errors.getvalue())
+        self.assertTrue(self.recorder.store.sessionSource)
+        with self.db() as db:
+            self.assertEqual([source for (source,) in db.execute("select source from sessions order by id")], ["hidpp", "upower"])
+
 
 class OwnershipTests(RecorderCase):
     def source(self, key=KEY):
