@@ -3786,6 +3786,24 @@ class RecorderTests(RecorderCase):
         self.assertEqual(self.recorder.entries[KEY].unsavedRows, [])
         self.assertEqual(self.rows()[-1][:4], (10, history.ORIGIN_EVENT, 50, 0))
 
+    def testAClearAfterAPartialLoadWaitsOnAHeldLockOnce(self):
+        self.seed(history.SOURCE_HIDPP)
+        with self.db() as db:
+            db.execute("update mice set reportsItselfSince = ?", (START - 600,))
+        with self.locked():
+            self.recorder.setWakeSupport(KEY, True)
+            self.marker(1000, history.ORIGIN_GAP)
+            self.event(1000, 59, origin=history.ORIGIN_READ)
+            entry = self.recorder.entries[KEY]
+            self.assertEqual((entry.mouseId, entry.loaded), (1, False))
+            with mock.patch.object(self.recorder, "load", wraps=self.recorder.load) as load:
+                self.event(1200, 55, origin=history.ORIGIN_READ)
+            self.assertEqual(load.call_count, 1)
+        self.at(1300 + history.OPEN_RETRY_SECONDS)
+        self.assertFalse(self.recorder.reportsItself(KEY))
+        with self.db() as db:
+            self.assertEqual(db.execute("select reportsItselfSince, wakeSupport from mice").fetchone(), (None, 1))
+
     def testAMouseRemovedBeforeItsFirstLoadKeepsItsQueue(self):
         entry = self.queueChanges(3)
         self.assertIsNone(entry.mouseId)

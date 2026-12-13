@@ -1996,7 +1996,9 @@ class Recorder(QObject):
         # the mouse moved two points without a battery event, so it doesn't report every step after all
         entry.track.reportsItselfSince = None
         entry.pendingFlags["reportsItselfSince"] = None
-        self.saveFlags(entry)
+        # a mouse not loaded yet saves the clear with this reading's own load, since loading here too would wait on a held lock twice
+        if (entry.loaded):
+            self.saveFlags(entry)
 
     def addMarker(self, key, origin, source=SOURCE_HIDPP, pathKey=False, at=None, arrived=None):
         self.followClock()
