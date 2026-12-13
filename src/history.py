@@ -372,6 +372,14 @@ class Store:
             return self.catchUpAt + OPEN_RETRY_SECONDS
         return None
 
+    def expireWaits(self):
+        # a stop or a handover drops the rows it can't save, so it tries the open and the catch up at once, while a reopen after corruption still runs the full check
+        if (self.neverOpens()):
+            return
+        self.lastAttempt = None
+        if (self.catchUpAt is not None):
+            self.catchUpAt = self.monotonic() - OPEN_RETRY_SECONDS
+
     def ensureOpen(self):
         if (self.db is not None):
             return True
@@ -1735,6 +1743,8 @@ class Recorder(QObject):
         self.flushHeld(entry)
         # the old owner's rows and wake flag the database didn't take are tried once more while it still owns the key, since a retry after the gap would save them as the new owner's
         if (entry.unsavedRows or "wakeSupport" in entry.pendingFlags):
+            if (self.store is not None):
+                self.store.expireWaits()
             if (self.ensureLoaded(entry, force=True)):
                 self.saveFlags(entry)
         # the level a reload carries is already saved, and a reopen inside that load carries it again, so it's never saved under the old owner
@@ -2072,6 +2082,10 @@ class Recorder(QObject):
 
     def stop(self):
         self.followClock()
+        # rows and flags the history doesn't have yet are lost at a stop, so the store's waits end for them, while a carried level is already saved
+        if (self.store is not None and any(entry.persist and (entry.unsavedRows or entry.pendingFlags or entry.pending or entry.held is not None) for entry in self.entries.values())):
+            self.store.expireWaits()
+            self.ready()
         for entry in self.entries.values():
             pending = entry.pending
             entry.pending = []

@@ -3727,6 +3727,67 @@ class RecorderTests(RecorderCase):
             self.recorder.stop()
         self.assertIn("Mouse " + KEY + " lost 2 rows the history didn't take before the service stopped", self.errors.getvalue())
 
+    def queueBehindAStartupLock(self, opens):
+        # the lock is gone before the first reading, while the store still waits out its retry of the open or the catch up
+        if (opens):
+            self.assertTrue(self.recorder.available())
+            self.recorder.stop()
+            self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        else:
+            legacy(self.folder, [])
+        with self.locked():
+            self.assertEqual(self.recorder.available(), opens)
+        self.assertEqual(self.recorder.store.isOpen(), opens)
+        self.upower(65, 50)
+        self.upower(90, 51, 1)
+        self.upower(120, 52)
+        self.assertEqual(len(self.recorder.entries[KEY].unsavedRows), 3)
+
+    def uPowerReadings(self):
+        return [row[2] for row in self.rows() if row[1] == history.ORIGIN_UPOWER]
+
+    def testAHandoverAfterAStartupLockSavesTheQueue(self):
+        self.queueBehindAStartupLock(False)
+        self.event(180, 53)
+        self.assertEqual(self.uPowerReadings(), [50, 51, 52])
+        self.assertNotIn(" lost ", self.errors.getvalue())
+
+    def testAStopAfterAStartupLockSavesTheQueue(self):
+        self.queueBehindAStartupLock(False)
+        self.recorder.stop()
+        self.assertEqual(self.uPowerReadings(), [50, 51, 52])
+        self.assertNotIn(" lost ", self.errors.getvalue())
+
+    def testAStopAfterAStartupLockOnTheCatchUpSavesTheQueue(self):
+        self.queueBehindAStartupLock(True)
+        self.recorder.stop()
+        self.assertEqual(self.uPowerReadings(), [50, 51, 52])
+        self.assertNotIn(" lost ", self.errors.getvalue())
+
+    def testAStopAfterCorruptionReopensWithTheFullCheck(self):
+        self.event(0, 50)
+        self.failQuery(corruption(), "insert into readings")
+        self.event(60, 49)
+        self.assertTrue(os.path.exists(os.path.join(self.folder, history.INTEGRITY_FLAG)))
+        self.event(120, 48)
+        checks = []
+        realConnect = sqlite3.connect
+
+        class Watched:
+            def __init__(self, real):
+                self.real = real
+
+            def execute(self, sql, *args):
+                checks.append(sql)
+                return self.real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+        with mock.patch.object(sqlite3, "connect", lambda *args, **kwargs: Watched(realConnect(*args, **kwargs))):
+            self.recorder.stop()
+        self.assertIn("pragma integrity_check", checks)
+        self.assertEqual([row[2] for row in self.rows() if row[1] == history.ORIGIN_EVENT], [50, 49, 48])
+
     def testALaterWakeLookupLeavesAnEarlierRiseOutOfTheCharges(self):
         with self.failOpening():
             self.recorder.setWakeSupport(KEY, None)
