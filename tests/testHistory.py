@@ -1835,6 +1835,19 @@ class StartupWaitTests(RecorderCase):
         self.recorder.stop()
         self.assertEqual(self.uPowerRows(), [])
 
+    def testAStopAfterTheWaitWritesNothingKept(self):
+        self.seed("hidpp")
+        self.event(0, 50)
+        self.at(61)
+        self.assertTrue(self.recorder.waitSettled)
+        self.upower(100, 48)
+        self.assertEqual(self.kept().reading.percent, 48)
+        self.recorder.clearUPower()
+        self.recorder.forget(KEY)
+        self.recorder.stop()
+        self.assertEqual(self.uPowerRows(), [])
+        self.assertEqual(self.source(), "hidpp")
+
     def testAWallClockStepDoesntReorderAKeptReading(self):
         self.seed("hidpp")
         self.event(0, 50)
