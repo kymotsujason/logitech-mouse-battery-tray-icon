@@ -118,7 +118,7 @@ SLOT_SECONDS = 2 * 60 * 60
 # each range's slot count and length, where None is a calendar month
 LEVEL_RANGES = {"day": (48, 30 * 60), "week": (SLOTS, SLOT_SECONDS), "month": (60, 12 * 60 * 60), "halfYear": (26, 7 * 24 * 60 * 60), "year": (52, 7 * 24 * 60 * 60), "all": (120, None)}
 # a long slot's level at its end says little, so these hold the lowest and highest level in each slot
-SPAN_RANGES = ("month", "halfYear", "year", "all")
+SPAN_RANGES = ("halfYear", "year", "all")
 LEVELS_VERSION = 1
 # a reading's height on the chart, which is its percent, or its rough level's height, or its millivolts for a mouse that reports only voltage
 VALUE_SQL = "coalesce(percent, case level " + " ".join("when '" + name + "' then " + str(height) for name, height in hidpp.LEVEL_HEIGHTS.items()) + " end, millivolts)"
@@ -2609,11 +2609,10 @@ def readLevels(db, key, rangeName, now):
     now = int(now)
     coarse = isCoarse(db, mouseId)
     if (rangeName not in SPAN_RANGES):
-        levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse)
+        # a month slot is half a day, long enough that a charge's level has mostly fallen back by its end
+        levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse, peaks=rangeName == "month")
         return levels
-    if (rangeName == "month" and coarse):
-        levels["slots"] = smoothSpanSlots(db, mouseId, [(now - (count - slot) * seconds, now - (count - slot - 1) * seconds) for slot in range(count)])
-    elif (seconds is None):
+    if (seconds is None):
         levels["slots"] = spanSlots(db, mouseId, monthEdges(firstSeen, now)[-count:])
     else:
         levels["slots"] = spanSlots(db, mouseId, [(now - (count - slot) * seconds, now - (count - slot - 1) * seconds) for slot in range(count)])
@@ -2848,7 +2847,7 @@ def smoothRows(db, mouseId, start, end):
 
 
 def rowValue(percent, level, millivolts):
-    # the same as VALUE_SQL, so a reading with only a rough level or a voltage counts in the smooth month the way it does in the other long ranges
+    # the same as VALUE_SQL, so a month slot's peak weighs a rough level or a voltage the way the long ranges do
     if (percent is not None):
         return percent
     if (level is not None):
@@ -2856,37 +2855,7 @@ def rowValue(percent, level, millivolts):
     return millivolts
 
 
-def smoothSpanSlots(db, mouseId, edges):
-    start = edges[0][0] - SMOOTH_LOOKBACK_SECONDS
-    before = db.execute("select origin, " + VALUE_SQL + " from readings where mouseId = ? and at < ? and origin in (0, 1, 4, 5) order by at desc, seq desc limit 1", (mouseId, start)).fetchone()
-    rows = smoothRows(db, mouseId, start, edges[-1][1])
-    carried = None if before is None or before[0] == ORIGIN_GAP else before[1]
-    slots = []
-    index = 0
-    for slot, (slotStart, end) in enumerate(edges):
-        limit = end + 1 if slot == len(edges) - 1 else end
-        while (index < len(rows) and rows[index][0] < slotStart):
-            if (rows[index][1] == ORIGIN_GAP):
-                carried = None
-            elif (rows[index][1] in READING_ORIGINS):
-                carried = rowValue(*rows[index][2:5])
-            index += 1
-        values = [] if carried is None else [carried]
-        while (index < len(rows) and rows[index][0] < limit):
-            if (rows[index][1] == ORIGIN_GAP):
-                carried = None
-            elif (rows[index][1] in READING_ORIGINS):
-                # a reading with no percent, level, or voltage leaves the level unknown after it, and adds nothing to the slot's lowest and highest
-                carried = rowValue(*rows[index][2:5])
-                if (carried is not None):
-                    values.append(carried)
-            index += 1
-        charges = db.execute("select count(*) from sessions where mouseId = ? and kind = ? and startAt >= ? and startAt < ?", (mouseId, CHARGE, slotStart, limit)).fetchone()[0]
-        slots.append([end, min(values), max(values), charges] if values else [end, None, None, charges])
-    return slots
-
-
-def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False):
+def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False, peaks=False):
     start = now - count * seconds
     first = start - SMOOTH_LOOKBACK_SECONDS if coarse else start
     # a gap before the window means nothing is known at its start, the same as a gap inside it
@@ -2908,6 +2877,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         slotEnd = slotStart + seconds
         # the newest slot ends at the query's own second, and a reading made during that second belongs in it
         limit = slotEnd + 1 if slot == count - 1 else slotEnd
+        peak = None
         while (index < len(rows) and rows[index][0] < limit):
             at, origin, percent, levelName, millivolts = rows[index]
             if (origin == ORIGIN_GAP):
@@ -2916,10 +2886,15 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
             elif (origin in READING_ORIGINS):
                 level = (percent, levelName, millivolts)
                 lastRead = level
+                value = rowValue(percent, levelName, millivolts)
+                if (value is not None and (peak is None or value > rowValue(*peak))):
+                    peak = level
             index += 1
         charged = any(chargeStart < limit and chargeEnd > slotStart for chargeStart, chargeEnd in charges)
         seen.append(lastRead)
-        if (level is None):
+        if (peaks and charged and peak is not None):
+            slots.append([slotEnd, peak[0], peak[1], peak[2], charged])
+        elif (level is None):
             slots.append([slotEnd, None, None, None, charged])
         else:
             slots.append([slotEnd, level[0], level[1], level[2], charged])

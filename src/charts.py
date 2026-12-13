@@ -14,7 +14,7 @@ RANGE_TITLES = {"day": "Battery Level, Last 24 Hours", "week": "Battery Level, L
 RANGE_EMPTY = {"day": "No readings in the last 24 hours", "week": "No readings in the last 7 days", "month": "No readings in the last 30 days", "halfYear": "No readings in the last 6 months", "year": "No readings in the last year", "all": "No readings yet"}
 # the same slot lengths as history.LEVEL_RANGES, where None is a calendar month
 RANGE_SECONDS = {"day": 30 * 60, "week": 2 * 60 * 60, "month": 12 * 60 * 60, "halfYear": 7 * 24 * 60 * 60, "year": 7 * 24 * 60 * 60, "all": None}
-SPAN_RANGES = ("month", "halfYear", "year", "all")
+SPAN_RANGES = ("halfYear", "year", "all")
 LABEL_SPACING = {"day": 40, "week": 40, "month": 64, "halfYear": 36, "year": 36, "all": 36}
 LEVEL_EMPTY = RANGE_EMPTY["week"]
 MAX_BAR_WIDTH = 24
@@ -213,7 +213,8 @@ class LevelChart(Chart):
         self.update()
 
     def isSpan(self):
-        return self.rangeName in SPAN_RANGES
+        # a service from before the month's floor bars still sends its spans until it restarts
+        return self.rangeName in SPAN_RANGES or (self.rangeName == "month" and bool(self.slots) and len(self.slots[0]) == 4)
 
     def emptyText(self):
         return self.message or RANGE_EMPTY[self.rangeName]
@@ -378,15 +379,24 @@ class LevelChart(Chart):
         start = self.slotStart(index)
         if (not self.isSpan()):
             moment = time.localtime(slot[0])
-            when = mice.DAY_NAMES[moment.tm_wday] + time.strftime(" %H:%M", moment)
+            if (self.voltage):
+                value = str(slot[3]) + " mV"
+            elif (slot[1] is None):
+                value = str(slot[2])
+            else:
+                value = str(slot[1]) + "%"
+            if (self.rangeName != "month"):
+                when = mice.DAY_NAMES[moment.tm_wday] + time.strftime(" %H:%M", moment)
+            elif (slot[4] and index not in self.estimated):
+                # a charged month slot stands at its peak, which came somewhere in its half day
+                begin = time.localtime(start)
+                return mice.MONTH_NAMES[begin.tm_mon - 1] + " " + str(begin.tm_mday) + time.strftime(", %H:%M to ", begin) + time.strftime("%H:%M", moment) + ", charged to " + value
+            else:
+                when = mice.MONTH_NAMES[moment.tm_mon - 1] + " " + str(moment.tm_mday) + time.strftime(" %H:%M", moment)
             charging = ", charging" if slot[4] else ""
             if (index in self.estimated):
                 charging = ", estimated"
-            if (self.voltage):
-                return when + ", " + str(slot[3]) + " mV" + charging
-            if (slot[1] is None):
-                return when + ", " + str(slot[2]) + charging
-            return when + ", " + str(slot[1]) + "%" + charging
+            return when + ", " + value + charging
         begin = time.localtime(start)
         if (index in self.estimated):
             return self.spanText(slot, begin) + ", estimated"

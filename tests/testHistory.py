@@ -2116,8 +2116,8 @@ class ClockFrameTests(RecorderCase):
         self.event(300, 78)
         self.clock.now = START + 3 * 24 * 60 * 60
         slots = self.recorder.levels(KEY, "month")["slots"]
-        # the month's slots are twelve hours long and the 54th starts at START
-        self.assertEqual([slot[1:3] for slot in slots[54:57]], [[78, 80], [78, 78], [78, 78]])
+        # the month's slots are twelve hours long and the 54th starts at START, so a reading still dated ahead would end the 55th
+        self.assertEqual([slot[1] for slot in slots[54:57]], [78, 78, 78])
 
     def testAClockStepThatMovesSavedRowsMovesTheRevisionAndSaysWhichMouse(self):
         self.event(0, 80)
@@ -5068,11 +5068,11 @@ class SummaryTests(RecorderCase):
         day = [slot[1] for slot in self.recorder.levels(KEY, "day")["slots"] if slot[1] is not None]
         self.assertEqual(week, [85, 75, 70, 70])
         self.assertEqual(day, [93, 90, 88, 85, 83, 80, 78, 75, 73, 70, 70, 70, 70, 70, 70, 70])
-        month = [slot[1:3] for slot in self.recorder.levels(KEY, "month")["slots"] if slot[1] is not None]
-        self.assertEqual(month, [[70, 93]])
+        month = [slot[1] for slot in self.recorder.levels(KEY, "month")["slots"] if slot[1] is not None]
+        self.assertEqual(month, [70])
         self.assertEqual(self.recorder.levels(KEY, "week")["slots"], self.recorder.summary(KEY)["recent"])
 
-    def testAReadingWithNoPercentLeavesTheSmoothMonthWorking(self):
+    def testAReadingWithNoPercentLeavesTheSmoothMonthLikeTheWeek(self):
         self.clock.now = START + 8 * 3600
         session = self.addSession(history.DISCHARGE, 0, None, 90, None)
         for hour, percent in enumerate((90, 85, 80, 75, 70)):
@@ -5083,7 +5083,9 @@ class SummaryTests(RecorderCase):
         # a mouse on the older battery feature reports a level of 0 while charging as unknown
         self.addReadingRow(5 * 3600, percent=None, charging=hidpp.CHARGING_CHARGING)
         month = self.recorder.levels(KEY, "month")["slots"]
-        self.assertEqual([slot[1:3] for slot in month if slot[1] is not None], [[70, 93]])
+        week = self.recorder.levels(KEY, "week")["slots"]
+        self.assertEqual(len(month), 60)
+        self.assertEqual((month[-1][1:4], week[-1][1:4]), ([None, None, None], [None, None, None]))
         self.assertEqual(len(self.recorder.levels(KEY, "day")["slots"]), 48)
 
     def testTheSmoothMonthKeepsARoughLevelTheWayTheYearDoes(self):
@@ -5098,7 +5100,7 @@ class SummaryTests(RecorderCase):
         with self.recorder.store.transaction():
             self.database.execute("insert into readings (mouseId, at, seq, percent, level, charging, power, origin) values (1, ?, 0, null, 'critical', 0, 0, ?)", (START + 5 * 3600, history.ORIGIN_EVENT))
         month = self.recorder.levels(KEY, "month")["slots"]
-        self.assertEqual([slot[1:3] for slot in month if slot[1] is not None], [[10, 93]])
+        self.assertEqual(month[-1][1:3], [None, "critical"])
         year = self.recorder.levels(KEY, "year")["slots"]
         self.assertEqual([slot[1] for slot in year if slot[1] is not None], [10])
 
@@ -5139,9 +5141,9 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(3600, history.ORIGIN_GAP)
         self.addReadingRow(40 * 3600, percent=70)
         month = self.recorder.levels(KEY, "month")
-        # the month's slots are twelve hours long and the 0th starts at START
-        self.assertEqual([slot[1:3] for slot in month["slots"][:4]], [[80, 80], [77, 77], [73, 73], [70, 70]])
-        self.assertEqual(month["estimated"], [1, 2])
+        # the month's slots are twelve hours long and the 0th starts at START, and it ends after the gap
+        self.assertEqual([slot[1] for slot in month["slots"][:4]], [78, 75, 73, 70])
+        self.assertEqual(month["estimated"], [0, 1, 2])
 
     def testAStretchWithNothingAfterItStaysEmpty(self):
         self.clock.now = START + 8 * 3600
@@ -5302,20 +5304,50 @@ class SummaryTests(RecorderCase):
         slots = self.recorder.levels(KEY, "day")["slots"]
         self.assertEqual([slot[1] for slot in slots[:3]], [80, 78, 78])
 
-    def testALongSlotSpansItsLowestToHighest(self):
+    def testTheMonthHasTwelveHourLevelBars(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
         self.addReadingRow(3 * 60 * 60, percent=70)
         self.addReadingRow(6 * 60 * 60, percent=60)
         slots = self.recorder.levels(KEY, "month")["slots"]
+        # the month's slots are twelve hours long and the 0th starts at START, and each holds the level at its end, the same as the day and the week
+        self.assertEqual([slot[1:] for slot in slots[:2]], [[60, None, None, False], [60, None, None, False]])
+
+    def testAChargedMonthSlotStandsAtItsPeak(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        self.addReadingRow(60, percent=30)
+        self.addSession(history.CHARGE, 2 * 60 * 60, 5 * 60 * 60, 30, 100)
+        self.addReadingRow(5 * 60 * 60, percent=100)
+        self.addReadingRow(11 * 60 * 60, percent=94)
+        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[1:] for slot in slots[:2]], [[100, None, None, True], [94, None, None, False]])
+        # the day and the week keep the level at the slot's end
+        recent, estimated = history.recentSlots(self.database, 1, int(START + 12 * 60 * 60), 1, 12 * 60 * 60)
+        self.assertEqual(recent[0][1:], [94, None, None, True])
+
+    def testAChargedMonthSlotsPeakComparesRoughLevelsByHeight(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        self.addRoughRow(60, level="low")
+        self.addSession(history.CHARGE, 2 * 60 * 60, 5 * 60 * 60, 10, 90)
+        self.addRoughRow(5 * 60 * 60, level="good")
+        self.addRoughRow(11 * 60 * 60, level="low")
+        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual(slots[0][1:], [None, "good", None, True])
+
+    def testALongSlotSpansItsLowestToHighest(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        self.addReadingRow(60, percent=90)
+        self.addReadingRow(3 * 60 * 60, percent=70)
+        self.addReadingRow(6 * 60 * 60, percent=60)
+        slots = [slot for slot in self.recorder.levels(KEY, "halfYear")["slots"] if slot[1] is not None]
         # the second slot holds no reading, so it carries the last level as a flat bar
         self.assertEqual([slot[1:3] for slot in slots[:2]], [[60, 90], [60, 60]])
 
     def testALongSlotStartsFromTheLevelCarriedIntoIt(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
-        self.addReadingRow(13 * 60 * 60, percent=80)
-        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.addReadingRow(8 * 24 * 60 * 60, percent=80)
+        slots = [slot for slot in self.recorder.levels(KEY, "halfYear")["slots"] if slot[1] is not None]
         self.assertEqual(slots[1][1:3], [80, 90])
 
     def testALongSlotCountsTheChargesStartedInIt(self):
@@ -5323,8 +5355,11 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(60, percent=30)
         self.addSession(history.CHARGE, 2 * 60 * 60, 3 * 60 * 60, 30, 80)
         self.addSession(history.CHARGE, 5 * 60 * 60, 6 * 60 * 60, 70, 90)
-        slots = self.recorder.levels(KEY, "month")["slots"]
-        self.assertEqual([slot[3] for slot in slots[:2]], [2, 0])
+        slots = self.recorder.levels(KEY, "halfYear")["slots"]
+        self.assertEqual([slot[3] for slot in slots if slot[3]], [2])
+        # the month's slots are twelve hours long and the 0th starts at START
+        month = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[4] for slot in month[:2]], [True, False])
 
     def testALongSlotAfterAGapIsEstimatedUntilTheNextReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
@@ -5332,8 +5367,9 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(6 * 60 * 60, origin=history.ORIGIN_GAP)
         self.addReadingRow(37 * 60 * 60, percent=85)
         month = self.recorder.levels(KEY, "month")
-        self.assertEqual([slot[1:3] for slot in month["slots"][:4]], [[90, 90], [88, 88], [87, 87], [85, 85]])
-        self.assertEqual(month["estimated"], [1, 2])
+        # the 0th slot ends after the gap, so it's estimated too
+        self.assertEqual([slot[1] for slot in month["slots"][:4]], [89, 88, 86, 85])
+        self.assertEqual(month["estimated"], [0, 1, 2])
 
     def testAllHasOneSlotPerLocalMonthSinceTheMouseWasFirstSeen(self):
         self.clock.now = START + 70 * 24 * 60 * 60
@@ -5358,7 +5394,7 @@ class SummaryTests(RecorderCase):
         self.clock.now = START + now + 0.4
         newest = self.recorder.summary(KEY)["recent"][-1]
         self.assertEqual((newest[1], newest[4]), (70, True))
-        for name in ("day", "week"):
+        for name in ("day", "week", "month"):
             newest = self.recorder.levels(KEY, name)["slots"][-1]
             self.assertEqual((newest[1], newest[4]), (70, True), name)
         for name in history.SPAN_RANGES:
@@ -5368,8 +5404,8 @@ class SummaryTests(RecorderCase):
     def testRoughLevelsAndMillivoltsBecomeHeights(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addRoughRow(60, level="good")
-        self.addRoughRow(13 * 60 * 60, millivolts=3850)
-        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.addRoughRow(8 * 24 * 60 * 60, millivolts=3850)
+        slots = [slot for slot in self.recorder.levels(KEY, "halfYear")["slots"] if slot[1] is not None]
         self.assertEqual([slot[1:3] for slot in slots[:2]], [[hidpp.LEVEL_HEIGHTS["good"], hidpp.LEVEL_HEIGHTS["good"]], [hidpp.LEVEL_HEIGHTS["good"], 3850]])
 
     def testAnUnknownRangeIsRefusedAndAnUnknownKeyIsEmpty(self):

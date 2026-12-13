@@ -86,6 +86,9 @@ def levelsFrom(reply, key, rangeName):
         return None
     # a span range's slots hold a low, a high, and a charge count, while the others hold a percent, a level, a voltage, and a charge flag
     length = 4 if rangeName in history.SPAN_RANGES else 5
+    if (rangeName == "month" and levels["slots"] and isinstance(levels["slots"][0], list) and len(levels["slots"][0]) == 4):
+        # a service from before the month's floor bars still sends its spans until it restarts
+        length = 4
     if (any(not isinstance(slot, list) or len(slot) != length for slot in levels["slots"])):
         return None
     return levels

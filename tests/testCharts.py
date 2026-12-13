@@ -531,6 +531,25 @@ class EnglishNameTests(ChartCase):
             chart.setSlots([[end, 20, 90, 1]], rangeName=rangeName)
             self.assertEqual(chart.hoverText(0), expected, rangeName)
 
+    def testTheMonthDrawsFloorBarsWithTheirDates(self):
+        chart = self.make(charts.LevelChart())
+        chart.resize(700, 238)
+        chart.setSlots([[self.at(10, 9, 12), 62, None, None, False], [self.at(10, 10), 100, None, None, True]], rangeName="month")
+        self.assertFalse(chart.isSpan())
+        self.assertEqual(chart.barRect(0).bottom(), chart.area().bottom())
+        self.assertEqual(chart.hoverText(0), "Oct 9 12:00, 62%")
+        # a charged slot stands at its peak, so its readout names the whole slot
+        self.assertEqual(chart.hoverText(1), "Oct 9, 12:00 to 00:00, charged to 100%")
+        chart.setSlots([[self.at(10, 9, 12), 62, None, None, False]], rangeName="month", estimated=[0])
+        self.assertEqual(chart.hoverText(0), "Oct 9 12:00, 62%, estimated")
+
+    def testAMonthFromAServiceBeforeTheFloorBarsStillDrawsItsSpans(self):
+        chart = self.make(charts.LevelChart())
+        chart.resize(700, 238)
+        chart.setSlots([[self.at(10, 9, 12), 20, 90, 1]], rangeName="month")
+        self.assertTrue(chart.isSpan())
+        self.assertLess(chart.barRect(0).bottom(), chart.area().bottom())
+
     def testTheMonthNamesAreEnglishUnderAnotherLocale(self):
         saved = locale.setlocale(locale.LC_TIME)
         chosen = None

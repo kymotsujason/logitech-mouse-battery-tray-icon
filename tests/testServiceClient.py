@@ -704,8 +704,17 @@ class DecodeTests(testHistory.RecorderCase):
         for rangeName in history.LEVEL_RANGES:
             right, wrong = (fourFields, fiveFields) if rangeName in history.SPAN_RANGES else (fiveFields, fourFields)
             self.assertIsNotNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf(rangeName, right)), testHistory.KEY, rangeName), rangeName)
-            self.assertIsNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf(rangeName, wrong)), testHistory.KEY, rangeName), rangeName)
+            if (rangeName != "month"):
+                self.assertIsNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf(rangeName, wrong)), testHistory.KEY, rangeName), rangeName)
             self.assertIsNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf(rangeName, right + [None])), testHistory.KEY, rangeName), rangeName)
+
+    def testAMonthDecodesInEitherShapeButNotBoth(self):
+        fiveFields = [[testHistory.START, 50, None, None, False]]
+        fourFields = [[testHistory.START, 20, 90, 1]]
+        # a service from before the month's floor bars still sends spans until it restarts
+        self.assertIsNotNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf("month", fiveFields)), testHistory.KEY, "month"))
+        self.assertIsNotNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf("month", fourFields)), testHistory.KEY, "month"))
+        self.assertIsNone(serviceClient.levelsFrom(self.replyOf(self.levelsOf("month", fiveFields + fourFields)), testHistory.KEY, "month"))
 
     def testRealLevelsOfEveryRangeDecode(self):
         self.event(0, 62)
