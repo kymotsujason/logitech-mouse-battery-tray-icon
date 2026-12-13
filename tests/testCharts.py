@@ -563,6 +563,14 @@ class EnglishNameTests(ChartCase):
         self.assertEqual(chart.hoverText(0), "Oct 9, 12:00 to 00:00, charged to 3850 mV")
         self.assertEqual(chart.hoverText(1), "Oct 10 12:00, good")
 
+    def testAFloorBarReadoutOnAVoltageChartNamesAPercentItsSlotHolds(self):
+        chart = self.make(charts.LevelChart())
+        chart.resize(700, 238)
+        # a charge saved from UPower before HID++ took over with a voltage reading
+        chart.setSlots([[self.at(10, 10), 80, None, None, True], [self.at(10, 10, 12), None, None, 3900, False]], True, "month")
+        self.assertEqual(chart.hoverText(0), "Oct 9, 12:00 to 00:00, charged to 80%")
+        self.assertEqual(chart.hoverText(1), "Oct 10 12:00, 3900 mV")
+
     def testAMonthFromAServiceBeforeTheFloorBarsStillDrawsItsSpans(self):
         chart = self.make(charts.LevelChart())
         chart.resize(700, 238)

@@ -240,6 +240,20 @@ class WindowTests(WindowCase):
         self.state(entry(reading=None))
         self.assertEqual((window.levelLabel.text(), window.statusLabel.text()), ("", "No reading yet"))
 
+    def testAVoltageHistoryWithNoLiveReadingIsDrawnOnAVoltageAxis(self):
+        summary = reply("02bc524c")
+        summary["recent"] = [[NOW - 7200, None, None, 3900, False], [NOW, None, None, 3700, False]]
+        self.watcher.answers["02bc524c"] = (summary, None)
+        window = self.opened(entry(reading=None))
+        chart = window.levelChart
+        self.assertEqual(chart.scale(), (3700, 3900, ["3900 mV", "3800 mV", "3700 mV"]))
+        month = levelsReply("02bc524c", "month")
+        month["slots"] = [[NOW - 43200, None, None, 3600, False], [NOW, None, None, 3950, True]]
+        self.watcher.levelAnswers[("02bc524c", "month")] = (month, None)
+        window.pickRange("month")
+        self.assertEqual(chart.scale(), (3600, 3950, ["3950 mV", "3775 mV", "3600 mV"]))
+        self.assertEqual([chart.barRect(index).height() for index in range(2)], [charts.MIN_BAR_HEIGHT / 3, chart.area().height()])
+
     def testTheStatusWordsFollowTheState(self):
         window = self.opened(entry(reading=hidpp.BatteryReading(45, hidpp.CHARGING_CHARGING)))
         self.assertEqual(window.statusLabel.text(), "Charging")
