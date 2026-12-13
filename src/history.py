@@ -212,6 +212,14 @@ def readingRow(reading, origin, at, arrived, elapsed):
     return Row(int(at), origin, reading.percent, reading.level, reading.charging, reading.power, reading.millivolts, arrived, elapsed)
 
 
+def sourceOf(origin):
+    if (origin == ORIGIN_UPOWER):
+        return SOURCE_UPOWER
+    if (origin in (ORIGIN_EVENT, ORIGIN_READ)):
+        return SOURCE_HIDPP
+    return None
+
+
 def secondsBetween(startAt, startElapsed, endAt, endElapsed):
     # a row from an earlier run, or from a recorder without a boot clock, has none, so only the wall clock can measure from it
     if (startElapsed is None or endElapsed is None):
@@ -223,16 +231,23 @@ def bootClock():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
-def savedTrack(db, mouseId):
+def savedTrack(db, mouseId, percents=False):
+    columns = TRACK_COLUMNS + ("percents",) if percents else TRACK_COLUMNS
     # an older release writes rows without updating the saved state, which the open session's id and reading count then no longer match
-    found = db.execute("select " + ", ".join("tracks." + name for name in TRACK_COLUMNS) + " from tracks join sessions on sessions.id = tracks.session where tracks.mouseId = ? and sessions.endAt is null and sessions.readingCount = tracks.readingCount", (mouseId,)).fetchone()
+    found = db.execute("select " + ", ".join("tracks." + name for name in columns) + " from tracks join sessions on sessions.id = tracks.session where tracks.mouseId = ? and sessions.endAt is null and sessions.readingCount = tracks.readingCount", (mouseId,)).fetchone()
     if (found is None):
         return None
-    saved = dict(zip(TRACK_COLUMNS, found))
+    saved = dict(zip(columns, found))
     try:
         saved["powers"] = Counter({power: count for power, count in json.loads(saved["powers"])})
     except (ValueError, TypeError):
         return None
+    if (percents and saved["percents"] is not None):
+        # percents that don't decode only cost the coarse test its exact start, so the newest readings stand in for them
+        try:
+            saved["percents"] = [int(percent) for percent in json.loads(saved["percents"])]
+        except (ValueError, TypeError):
+            saved["percents"] = None
     return saved
 
 
@@ -666,16 +681,23 @@ class Store:
 
 
 class DbWriter:
-    def __init__(self, db, mouseId):
+    def __init__(self, db, mouseId, sessionSource=False, trackPercents=False):
         self.db = db
         self.mouseId = mouseId
+        self.sessionSource = sessionSource
+        self.trackPercents = trackPercents
 
     def insertReading(self, row):
         # a clock that steps back can land on a second that already has rows, so the next free seq is looked up instead of counted
         self.db.execute("insert into readings (mouseId, at, seq, percent, level, charging, power, millivolts, origin) values (?, ?, (select coalesce(max(seq) + 1, 0) from readings where mouseId = ? and at = ?), ?, ?, ?, ?, ?, ?)", (self.mouseId, row.at, self.mouseId, row.at, row.percent, row.level, row.charging, row.power, row.millivolts, row.origin))
 
     def insertSession(self, session):
-        cursor = self.db.execute("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (self.mouseId, session.kind, session.startAt, session.endAt, session.startPercent, session.endPercent, session.power(), session.readingCount, session.slowCount, session.errorCount, int(session.inferred)))
+        columns = ["mouseId", "kind", "startAt", "endAt", "startPercent", "endPercent", "power", "readingCount", "slowCount", "errorCount", "inferred"]
+        values = [self.mouseId, session.kind, session.startAt, session.endAt, session.startPercent, session.endPercent, session.power(), session.readingCount, session.slowCount, session.errorCount, int(session.inferred)]
+        if (self.sessionSource):
+            columns.append("source")
+            values.append(session.source)
+        cursor = self.db.execute("insert into sessions (" + ", ".join(columns) + ") values (" + ", ".join("?" * len(values)) + ")", values)
         return cursor.lastrowid
 
     def updateSession(self, session):
@@ -699,7 +721,12 @@ class DbWriter:
         last = track.last
         if (session is None or last is None):
             return
-        self.db.execute("insert or replace into tracks (mouseId, " + ", ".join(TRACK_COLUMNS) + ") values (?" + ", ?" * len(TRACK_COLUMNS) + ")", (self.mouseId, session.id, session.readingCount, last.at, last.origin, last.percent, last.level, last.charging, last.power, last.millivolts, track.lastPower, session.lastPercent, session.lowest, json.dumps(list(session.powers.items())), newest.at, newest.origin))
+        columns = TRACK_COLUMNS
+        values = (self.mouseId, session.id, session.readingCount, last.at, last.origin, last.percent, last.level, last.charging, last.power, last.millivolts, track.lastPower, session.lastPercent, session.lowest, json.dumps(list(session.powers.items())), newest.at, newest.origin)
+        if (self.trackPercents):
+            columns += ("percents",)
+            values += (json.dumps(list(track.percents)),)
+        self.db.execute("insert or replace into tracks (mouseId, " + ", ".join(columns) + ") values (?" + ", ?" * len(columns) + ")", values)
 
     def shift(self, since, moved):
         # each row goes to the next free seq of its new second in the order it was saved, so rows that land on one second keep their order
@@ -908,6 +935,7 @@ class Session:
         self.errorCount = 0
         self.fromCode = fromCode
         self.inferred = inferred
+        self.source = sourceOf(row.origin)
         self.lowest = None
         # a rebound that rejoined this discharge, whose drops settle the way a new discharge's do
         self.settleAt = None
@@ -1047,6 +1075,11 @@ class Track:
         writer.insertReading(row)
         previous = self.last
         boundary = self.boundary
+        if (previous is not None and sourceOf(previous.origin) != sourceOf(row.origin)):
+            # the two sources measure the level their own ways, so a reading from the other one is compared with nothing, as the first after a gap is
+            self.crossSource(writer)
+            previous = None
+            boundary = True
         if (row.percent is not None):
             self.percents.append(row.percent)
             self.coarse = all(percent % COARSE_STEP == 0 for percent in self.percents)
@@ -1086,6 +1119,16 @@ class Track:
             self.lastPower = row.power
         self.last = row
         self.boundary = False
+
+    def crossSource(self, writer):
+        if (self.session is not None):
+            self.endSession(writer)
+        self.rebound = None
+        self.step = None
+        self.lastPower = None
+        self.rises = 0
+        self.percents.clear()
+        self.coarse = True
 
     def seesWakes(self):
         return self.wakeSupport and not self.wakesUnseen
@@ -1513,7 +1556,7 @@ class Recorder(QObject):
         if ("wakeSupport" in entry.pendingFlags):
             db.execute("update mice set wakeSupport = ? where id = ?", (int(entry.pendingFlags["wakeSupport"]), entry.mouseId))
         if ("reportsItselfSince" in entry.pendingFlags):
-            DbWriter(db, entry.mouseId).updateReportsItself(entry.pendingFlags["reportsItselfSince"])
+            DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents).updateReportsItself(entry.pendingFlags["reportsItselfSince"])
 
     def addReading(self, key, reading, origin, name=None, source=SOURCE_HIDPP, pathKey=False, at=None, arrived=None):
         self.followClock()
@@ -1569,7 +1612,7 @@ class Recorder(QObject):
             return
         try:
             with self.store.transaction() as db:
-                DbWriter(db, entry.mouseId).shift(since, moved)
+                DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents).shift(since, moved)
         except sqlite3.Error as error:
             entry.track.shift(since, moved)
             self.writeFailed(entry, error)
@@ -1802,7 +1845,7 @@ class Recorder(QObject):
             with self.store.transaction():
                 db.execute("update mice set name = coalesce(?, name), source = ? where id = ?", (entry.name, entry.source, entry.mouseId))
                 self.writeFlags(db, entry)
-            saved = savedTrack(db, entry.mouseId)
+            saved = savedTrack(db, entry.mouseId, self.store.trackPercents)
             if (saved is not None):
                 track.last = Row(*(saved[name] for name in ("at", "origin", "percent", "level", "charging", "power", "millivolts")))
                 track.lastPower = saved["lastPower"]
@@ -1814,8 +1857,12 @@ class Recorder(QObject):
                 power = db.execute("select power from readings where mouseId = ? and power is not null order by at desc, seq desc limit 1", (entry.mouseId,)).fetchone()
                 track.lastPower = None if power is None else power[0]
             track.session = self.loadOpenSession(db, entry.mouseId, saved, int(self.clock()), self.bootNow())
-            # the newest readings are enough to tell, and reading them all would scan a coarse mouse's whole history at every load
-            track.percents.extend(reversed(newestPercents(db, entry.mouseId)))
+            if (saved is not None and saved.get("percents") is not None):
+                # the track's own percents were cleared at the last source boundary, which the newest readings know nothing of
+                track.percents.extend(saved["percents"])
+            else:
+                # the newest readings are enough to tell, and reading them all would scan a coarse mouse's whole history at every load
+                track.percents.extend(reversed(newestPercents(db, entry.mouseId)))
             track.coarse = all(percent % COARSE_STEP == 0 for percent in track.percents)
             # a step during this run moves only rows it saves, so nothing older than the newest date saved before it
             entry.runSince = None
@@ -1880,7 +1927,7 @@ class Recorder(QObject):
         if (saving):
             try:
                 with self.store.transaction() as db:
-                    writer = DbWriter(db, entry.mouseId)
+                    writer = DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents)
                     if (entry.nameChanged):
                         db.execute("update mice set name = ? where id = ?", (entry.name, entry.mouseId))
                     self.writeFlags(db, entry)

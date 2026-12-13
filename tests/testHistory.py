@@ -130,6 +130,11 @@ class RecorderCase(unittest.TestCase):
         self.recorder.addReading(key, battery(percent, charging, power, **kwargs), origin, name="PRO X3 SUPERSTRIKE", at=START + seconds)
         self.at(seconds + history.WAKE_SET_SECONDS)
 
+    def upower(self, seconds, percent, charging=0, key=KEY):
+        self.clock.now = START + seconds
+        self.recorder.addReading(key, hidpp.BatteryReading(percent, charging), history.ORIGIN_UPOWER, name="PRO X3 SUPERSTRIKE", source=history.SOURCE_UPOWER, at=START + seconds)
+        self.at(seconds + history.WAKE_SET_SECONDS)
+
     def marker(self, seconds, origin, key=KEY):
         self.clock.now = START + seconds
         self.recorder.addMarker(key, origin, at=START + seconds)
@@ -1126,6 +1131,73 @@ class UPowerWakeTests(RecorderCase):
         self.upower(401, 60, charging=hidpp.CHARGING_CHARGING)
         self.upower(1000, 62, charging=hidpp.CHARGING_CHARGING)
         self.assertEqual([(s[0], s[3], s[9]) for s in self.sessions()], [(0, 60, 0), (1, 60, 0)])
+
+
+class SourceBoundaryTests(RecorderCase):
+    def testAHidppRiseAfterAUPowerReadingInfersNoCharge(self):
+        self.upower(0, 40)
+        self.upower(600, 38)
+        self.event(1200, 50)
+        sessions = self.sessions()
+        self.assertEqual([(row[0], row[9]) for row in sessions], [(history.DISCHARGE, 0), (history.DISCHARGE, 0)])
+        self.assertEqual(sessions[0][2], 600)
+        with self.db() as db:
+            self.assertEqual([row[0] for row in db.execute("select source from sessions order by id")], ["upower", "hidpp"])
+
+    def testTheBoundaryHoldsAfterARestart(self):
+        self.upower(0, 40)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.event(1200, 50)
+        self.assertEqual([row[9] for row in self.sessions()], [0, 0])
+        self.assertEqual(len(self.sessions()), 2)
+
+    def testAChargingCodeOnTheFirstRowStartsACharge(self):
+        self.upower(0, 40)
+        self.event(600, 41, charging=hidpp.CHARGING_CHARGING)
+        with self.db() as db:
+            self.assertEqual(db.execute("select kind, source from sessions order by id").fetchall(), [(history.DISCHARGE, "upower"), (history.CHARGE, "hidpp")])
+
+    def testAWaitingReboundIsClearedAtTheBoundary(self):
+        track = history.Track(True)
+        writer = history.NullWriter()
+        track.applyReading(history.Row(START, history.ORIGIN_EVENT, 40, power=1), writer)
+        track.applyMarker(history.Row(START + 600, history.ORIGIN_GAP), writer)
+        track.applyReading(history.Row(START + 1200, history.ORIGIN_EVENT, 50), writer)
+        self.assertIsNotNone(track.rebound)
+        self.assertEqual(track.lastPower, 1)
+        track.applyReading(history.Row(START + 1300, history.ORIGIN_UPOWER, 44), writer)
+        self.assertIsNone(track.rebound)
+        self.assertFalse(track.step.live)
+        self.assertEqual(list(track.percents), [44])
+        self.assertIsNone(track.lastPower)
+
+    def testAHidppEventRightAfterAUPowerReadingSetsNoReportsItself(self):
+        track = history.Track(True)
+        writer = history.NullWriter()
+        track.applyReading(history.Row(START, history.ORIGIN_UPOWER, 60), writer)
+        track.applyReading(history.Row(START + 600, history.ORIGIN_UPOWER, 59), writer)
+        track.applyReading(history.Row(START + 1200, history.ORIGIN_EVENT, 58), writer)
+        self.assertIsNone(track.reportsItselfSince)
+        self.assertFalse(track.step.live)
+
+    def testAVoltageOnlyReadingAtTheBoundaryStartsNoStep(self):
+        track = history.Track(True)
+        writer = history.NullWriter()
+        track.applyReading(history.Row(START, history.ORIGIN_UPOWER, 60), writer)
+        track.applyReading(history.Row(START + 600, history.ORIGIN_EVENT, None, millivolts=3900), writer)
+        self.assertIsNone(track.step)
+        self.assertEqual(track.session.kind, history.DISCHARGE)
+
+    def testARestartAfterASwitchRestoresPercentsFromTheTrack(self):
+        # a coarse HID++ mouse whose first reading after UPower is a five, then a restart, then a 5 point rise
+        self.upower(0, 41)
+        self.event(600, 40)
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        self.event(1800, 45)
+        # newestPercents would read 41 and 40, call the mouse fine, and infer a charge on the 5 point rise
+        self.assertEqual([row[9] for row in self.sessions()], [0, 0])
 
 
 class ClockStepTests(RecorderCase):
