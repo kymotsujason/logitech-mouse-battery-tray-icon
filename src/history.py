@@ -67,6 +67,7 @@ CLEAR_POINTS = 2
 CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 FAILED_OPEN = "open"
 FAILED_SAVE = "save"
+FAILED_UPDATE = "update"
 FAILED_READ = "read"
 FAILED_EXPORT = "export"
 FAILED_BUDGET = "budget "
@@ -484,8 +485,10 @@ class Store:
 
     def addColumns(self):
         # a session's own readings name its source, while the mouse's saved source can have changed since, through a handover saved before the column was there
-        self.sessionSource = self.addColumn("sessions", "source", "text", "update sessions set source = coalesce(" + SESSION_START_SOURCE + ", (select source from mice where mice.id = sessions.mouseId)) where source is null")
-        self.trackPercents = self.addColumn("tracks", "percents", "text")
+        self.sessionSource, sessionsDone = self.addColumn("sessions", "source", "text", "update sessions set source = coalesce(" + SESSION_START_SOURCE + ", (select source from mice where mice.id = sessions.mouseId)) where source is null")
+        self.trackPercents, tracksDone = self.addColumn("tracks", "percents", "text")
+        if (sessionsDone and tracksDone):
+            self.works(FAILED_UPDATE, "The history is updated for this version")
 
     def addColumn(self, table, column, definition, backfill=None):
         # older releases name every column they write, so a new one comes without a new version, and the backfill runs at every open for the rows an older release inserted since
@@ -501,9 +504,10 @@ class Store:
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 raise
-            self.say("Couldn't save to the history: " + describe(error), FAILED_SAVE)
-            return found
-        return True
+            # its own kind of failure, so a save that works elsewhere doesn't say the history is saving again while the column still waits
+            self.say("Couldn't update the history for this version (" + describe(error) + "), so that waits until the history opens again", FAILED_UPDATE)
+            return found, False
+        return True, True
 
     def hasColumn(self, table, column):
         return column in [row[1] for row in self.db.execute("pragma table_info(" + table + ")")]

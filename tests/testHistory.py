@@ -288,7 +288,7 @@ class StoreTests(RecorderCase):
         self.recorder.stop()
         legacy(self.folder, [])
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
-        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
             self.assertTrue(self.recorder.available())
         self.assertFalse(self.recorder.store.sessionSource)
         self.event(0, 50)
@@ -320,7 +320,30 @@ class StoreTests(RecorderCase):
         self.assertFalse(self.recorder.store.sessionSource)
         self.assertNotIn("source", self.columns("sessions"))
         self.assertTrue(self.recorder.store.canSave())
-        self.assertIn("Couldn't save to the history: ", self.errors.getvalue())
+        self.assertIn("Couldn't update the history for this version (database or disk is full)", self.errors.getvalue())
+
+    def testAFailedBackfillNeverSaysTheHistoryIsSavingAgain(self):
+        self.recorder.stop()
+        legacy(self.folder, [("insert into mice (id, key, source, firstSeen) values (1, ?, 'hidpp', ?)", (KEY, START)), ("insert into sessions (mouseId, kind, startAt, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 0, 0, 0, 0)", (START,))])
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
+        with self.failingStatement(sqlite3.OperationalError("database or disk is full"), "update sessions set source") as failed:
+            self.assertTrue(self.recorder.available())
+        self.assertEqual(len(failed), 1)
+        self.event(0, 50)
+        self.assertNotIn("The history is saving again", self.errors.getvalue())
+        # the journal's failures last for the run, so the line that ends this one comes from a reopen in the same run
+        self.recorder.store.closeQuietly()
+        self.assertTrue(self.recorder.available())
+        self.assertTrue(self.recorder.store.sessionSource)
+        self.assertEqual(self.errors.getvalue().splitlines()[-1], "The history is updated for this version")
+
+    def testAFailedPercentsAddNeverSaysTheHistoryIsSavingAgain(self):
+        with self.failingStatement(sqlite3.OperationalError("database or disk is full"), "alter table tracks") as failed:
+            self.assertTrue(self.recorder.available())
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(self.recorder.store.trackPercents)
+        self.event(0, 50)
+        self.assertNotIn("The history is saving again", self.errors.getvalue())
 
     def testANewDatabaseGetsItsSchemaAndVersion(self):
         self.assertTrue(self.recorder.available())
@@ -1190,7 +1213,7 @@ class SourceBoundaryTests(RecorderCase):
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
         # a history whose sessions have no source column gives the session the mouse's saved source
         entry = self.restart()
-        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
             self.assertTrue(self.recorder.ensureLoaded(entry))
         self.assertFalse(self.recorder.store.sessionSource)
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
@@ -1246,7 +1269,7 @@ class SourceBoundaryTests(RecorderCase):
     def testARestoredSessionWithoutTheColumnTakesItsReadingsSource(self):
         self.legacyUPowerSession(sessionSource=False)
         entry = self.recorder.entryFor(KEY)
-        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
             self.assertTrue(self.recorder.ensureLoaded(entry))
         self.assertFalse(self.recorder.store.sessionSource)
         self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
@@ -4811,7 +4834,7 @@ class SummaryTests(RecorderCase):
         self.switchedAfterTwelveDischarges()
         with self.db() as db:
             db.execute("alter table sessions drop column source")
-        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: (False, False)):
             summary = self.recorder.summary(KEY)
         self.assertFalse(self.recorder.store.sessionSource)
         self.assertEqual(summary["source"], "upower")
