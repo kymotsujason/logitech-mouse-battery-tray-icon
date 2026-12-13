@@ -555,6 +555,14 @@ class EnglishNameTests(ChartCase):
         chart.setSlots([[self.at(10, 9, 12), 62, None, None, False]], rangeName="month", estimated=[0])
         self.assertEqual(chart.hoverText(0), "Oct 9 12:00, 62%, estimated")
 
+    def testAFloorBarReadoutNamesTheValueItsSlotHolds(self):
+        chart = self.make(charts.LevelChart())
+        chart.resize(700, 238)
+        # a mouse found with no live reading leaves the chart on percents, while its saved month can hold only millivolts or a rough level
+        chart.setSlots([[self.at(10, 10), None, None, 3850, True], [self.at(10, 10, 12), None, "good", None, False]], rangeName="month")
+        self.assertEqual(chart.hoverText(0), "Oct 9, 12:00 to 00:00, charged to 3850 mV")
+        self.assertEqual(chart.hoverText(1), "Oct 10 12:00, good")
+
     def testAMonthFromAServiceBeforeTheFloorBarsStillDrawsItsSpans(self):
         chart = self.make(charts.LevelChart())
         chart.resize(700, 238)

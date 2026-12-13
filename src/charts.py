@@ -388,7 +388,8 @@ class LevelChart(Chart):
         start = self.slotStart(index)
         if (not self.isSpan()):
             moment = time.localtime(slot[0])
-            if (self.voltage):
+            # a mouse found with no live reading leaves the chart on percents, so a slot that holds only a rough level or millivolts is named by what it holds
+            if (self.voltage or (slot[1] is None and slot[2] is None and slot[3] is not None)):
                 value = str(slot[3]) + " mV"
             elif (slot[1] is None):
                 value = str(slot[2])
