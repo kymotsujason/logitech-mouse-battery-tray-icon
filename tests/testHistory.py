@@ -1369,6 +1369,14 @@ class OwnershipTests(RecorderCase):
         self.upower(1300, 47)
         self.assertEqual([row[2] for row in self.rows() if row[1] == history.ORIGIN_UPOWER], [48, 47])
 
+    def testAHandoverInsideForgetDropsTheForgettingSourcesPart(self):
+        self.event(0, 50)
+        self.upower(600, 48)
+        self.clock.now = START + 700
+        self.recorder.forget(KEY)
+        self.assertEqual(list(self.recorder.sources[KEY]), [history.SOURCE_UPOWER])
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+
     def testRuleFiveComparesWithTheOwnersTimesFromBeforeForget(self):
         # a kept reading older than HID++'s newest reading, so a forget that dropped HID++'s times first would hand it over
         self.event(0, 50)

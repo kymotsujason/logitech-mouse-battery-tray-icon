@@ -1458,10 +1458,11 @@ class Recorder(QObject):
             self.process(entry, row)
         self.flushHeld(entry)
         # the handover check reads the owner's times before they're dropped, and a key it hands over stays for the other source
-        if (entry.persist and self.afterQuiet(entry)):
+        handedOver = entry.persist and self.afterQuiet(entry)
+        self.dropSource(key, source)
+        if (handedOver):
             self.schedule()
             return
-        self.dropSource(key, source)
         # a flag change or a row the database hasn't taken yet would be lost, so that entry stays for the retry, unless no save ever will or the mouse has no row to save it to
         if ((entry.pendingFlags or entry.unsaved is not None) and entry.persist and entry.mouseId is not None and self.store is not None and not self.store.neverOpens()):
             self.schedule()
