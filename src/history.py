@@ -61,6 +61,8 @@ COARSE_WATCHED_SECONDS = 60 * 60
 SMOOTH_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
 MILLIVOLT_STEP = 20
 REPORTS_ITSELF_AFTER_SECONDS = 60
+# how long UPower waits at the start before it claims a key or takes one from HID++, which gives the HID++ search time to find its mice
+STARTUP_WAIT_SECONDS = 60
 CLEAR_POINTS = 2
 CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 FAILED_OPEN = "open"
@@ -1363,7 +1365,7 @@ class MouseEntry:
 class Recorder(QObject):
     changed = pyqtSignal(str)
 
-    def __init__(self, folder=None, clock=time.time, timers=True, monotonic=time.monotonic, boottime=None):
+    def __init__(self, folder=None, clock=time.time, timers=True, monotonic=time.monotonic, boottime=None, startupWait=None):
         super().__init__()
         # the wall clock dates the rows, while every wait runs on the monotonic one
         self.clock = clock
@@ -1385,6 +1387,10 @@ class Recorder(QObject):
         self.revisions = 0
         self.newMice = NEW_MICE_BURST
         self.newMiceAt = None
+        self.startupWait = STARTUP_WAIT_SECONDS if startupWait is None else startupWait
+        self.startedAt = monotonic()
+        # the first event or timer run after the wait's end settles UPower's kept readings, and nothing waits on it after that
+        self.waitSettled = self.startupWait <= 0
         self.timer = None
         if (timers):
             self.timer = QTimer(self)
@@ -1447,6 +1453,7 @@ class Recorder(QObject):
     def forget(self, key, source=SOURCE_HIDPP):
         # a mouse that left is dropped after its rows go out, so identities that come and go don't pile up, and one that comes back loads its saved flags again
         self.followClock()
+        self.followWait()
         entry = self.entries.get(key)
         if (key in self.sources):
             self.noteQuiet(key, source, self.monotonic())
@@ -1564,10 +1571,62 @@ class Recorder(QObject):
         return state.quietAt is None or state.quietAt < state.readAt
 
     def inWait(self):
-        return False
+        return not self.waitSettled and self.monotonic() < self.startedAt + self.startupWait
 
     def mayClaim(self, entry, source):
-        return True
+        # in the wait UPower claims only a key it saved itself, since the HID++ search may not have found that mouse yet
+        if (source == SOURCE_HIDPP or not self.inWait()):
+            return True
+        return self.savedSourceOf(entry) == SOURCE_UPOWER
+
+    def savedSourceOf(self, entry):
+        if (self.store is None):
+            return None
+        # a history that can't answer may still call the key HID++'s, so the reading is kept and the next one asks again
+        if (not self.available()):
+            return SOURCE_HIDPP
+        try:
+            found = self.store.db.execute("select source from mice where key = ?", (entry.key,)).fetchone()
+        except sqlite3.Error as error:
+            if (isCorruption(error)):
+                self.markCorrupt(error)
+            else:
+                self.store.say("Couldn't read the history: " + describe(error), FAILED_READ)
+            return SOURCE_HIDPP
+        self.store.works(FAILED_READ, "The history can be read again")
+        return None if found is None else found[0]
+
+    def followWait(self):
+        if (self.waitSettled or self.monotonic() < self.startedAt + self.startupWait):
+            return
+        self.waitSettled = True
+        settled = False
+        for key in list(self.sources):
+            state = self.sources.get(key, {}).get(SOURCE_UPOWER)
+            if (state is None or state.kept is None):
+                continue
+            kept = state.kept
+            entry = self.entryFor(key)
+            if (entry.source is None):
+                self.claimKey(entry, SOURCE_UPOWER, EVENT_READING, self.monotonic())
+            elif (entry.source == SOURCE_HIDPP and not self.isAwake(key, SOURCE_HIDPP)):
+                owner = self.sources[key].get(SOURCE_HIDPP)
+                if (owner is not None and owner.readAt is not None and kept.arrived <= owner.readAt):
+                    continue
+                self.handOver(entry, SOURCE_UPOWER)
+            else:
+                continue
+            self.writeKept(entry, kept)
+            settled = True
+        if (settled):
+            self.schedule()
+
+    def clearUPower(self):
+        # the UPower feed stopping isn't an event, so it leaves the wait as it is and only makes sure no key changes hands on the way out
+        for states in self.sources.values():
+            state = states.get(SOURCE_UPOWER)
+            if (state is not None):
+                state.kept = None
 
     def applyOwnerFlag(self, entry):
         # a UPower flag says its link drops on sleep while a HID++ one says the mouse has the wake feature, so the track only takes its owner's own flag
@@ -1660,6 +1719,11 @@ class Recorder(QObject):
         if (owner is not None and owner.readAt is not None and kept.arrived <= owner.readAt):
             return False
         self.handOver(entry, otherSource(entry.source))
+        self.writeKept(entry, kept)
+        return True
+
+    def writeKept(self, entry, kept):
+        # dated when its source gets the key, so its row can't land before the old owner's last one
         row = readingRow(kept.reading, kept.origin, int(self.clock()), self.monotonic(), self.bootNow())
         if (kept.name and kept.name != entry.name):
             entry.name = kept.name
@@ -1667,11 +1731,11 @@ class Recorder(QObject):
         self.write(entry, row)
         entry.latest = row
         entry.latestBroken = False
-        return True
 
     def cantRead(self, key, pathKey=False, arrived=None):
         # HID++ lost the mouse by a route that saves no marker, so its quiet time moves and no row is written
         self.followClock()
+        self.followWait()
         entry = self.entries.get(key)
         if (pathKey or (entry is not None and not entry.persist)):
             return
@@ -1682,6 +1746,7 @@ class Recorder(QObject):
     def setWakeSupport(self, key, supported, pathKey=False, source=SOURCE_HIDPP):
         # None is a lookup that didn't answer, which leaves the saved flag as it is and counts wakes as unseen until one answers
         self.followClock()
+        self.followWait()
         entry = self.entryFor(key, pathKey)
         if (not entry.persist):
             if (not self.claimPath(entry, source)):
@@ -1731,6 +1796,7 @@ class Recorder(QObject):
 
     def addReading(self, key, reading, origin, name=None, source=SOURCE_HIDPP, pathKey=False, at=None, arrived=None):
         self.followClock()
+        self.followWait()
         at = self.clock() if at is None else at
         # a report carries the moment the worker read it, which can be well before the Qt thread gets to it
         arrived = self.monotonic() if arrived is None else arrived
@@ -1750,6 +1816,8 @@ class Recorder(QObject):
                     state.seen = seen
                     state.seenAt = arrived
             if (not self.admit(entry, source, EVENT_READING, compareAt, KeptReading(reading, origin, name, compareAt))):
+                # a reading kept through the wait is settled on the timer, which may be the next thing to run
+                self.schedule()
                 return
         if (name and name != entry.name):
             entry.name = name
@@ -1827,6 +1895,7 @@ class Recorder(QObject):
 
     def addMarker(self, key, origin, source=SOURCE_HIDPP, pathKey=False, at=None, arrived=None):
         self.followClock()
+        self.followWait()
         at = int(self.clock() if at is None else at)
         arrived = self.monotonic() if arrived is None else arrived
         entry = self.entryFor(key, pathKey)
@@ -1857,6 +1926,7 @@ class Recorder(QObject):
 
     def tick(self):
         self.followClock()
+        self.followWait()
         now = self.monotonic()
         for entry in list(self.entries.values()):
             while (entry.pending and entry.pending[0].arrived <= now - WAKE_SET_SECONDS):
@@ -1923,6 +1993,8 @@ class Recorder(QObject):
                 due.append(retry)
             if (self.store.canSave()):
                 due += [self.monotonic() if entry.retryAt is None else entry.retryAt for entry in self.entries.values() if self.waitsToSave(entry)]
+        if (not self.waitSettled and any(states.get(SOURCE_UPOWER) is not None and states[SOURCE_UPOWER].kept is not None for states in self.sources.values())):
+            due.append(self.startedAt + self.startupWait)
         if (not due):
             self.timer.stop()
             return
