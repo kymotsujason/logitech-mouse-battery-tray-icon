@@ -1945,7 +1945,8 @@ class Recorder(QObject):
         since = entry.runSince
         tracked = entry.runAfter is None or since + moved > entry.runAfter
         if (not self.store.canSave() or self.opened != self.store.opened):
-            # the rows this run saved keep their dates, as rows do when the clock is set while nothing runs, and loading again tracks the run from its next row
+            # the rows this run saved keep their dates, as rows do when the clock is set while nothing runs, and loading again tracks the run from its next row, so only a copy moves and the committed snapshot still matches them
+            entry.track = entry.track.copy()
             entry.track.shift(since, moved)
             self.unload(entry, keepLevel=True)
             return
@@ -1953,6 +1954,7 @@ class Recorder(QObject):
             with self.store.transaction() as db:
                 DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents).shift(since, moved)
         except sqlite3.Error as error:
+            entry.track = entry.track.copy()
             entry.track.shift(since, moved)
             self.writeFailed(entry, error)
             # the rows kept their dates, so the track is loaded from them again, and the next reading loads it even at the same level

@@ -2708,6 +2708,31 @@ class ClockFrameTests(RecorderCase):
         # the month's half day peaks at the charge's own reading, so the day's newest slot is the one that shows where it ended
         self.assertEqual(self.recorder.levels(KEY, "day")["slots"][-1][1:], [60, None, None, False])
 
+    def reboundAfterARest(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(0, 59)
+        self.asleep(600)
+        self.marker(9000, history.ORIGIN_WAKE)
+        self.event(9001, 65)
+        self.event(9100, 62)
+
+    def testAFailedStepKeepsTheDropsAfterAReboundUnmeasured(self):
+        self.reboundAfterARest()
+        self.failedStep(5)
+        for index in range(5):
+            self.event(9200 + index * 100, 58 - index)
+        self.assertEqual([step[3:5] for step in self.steps() if step[6]], [])
+
+    def testAStepWhileTheHistoryIsClosedKeepsTheDropsAfterAReboundUnmeasured(self):
+        self.reboundAfterARest()
+        self.recorder.store.closeQuietly()
+        self.clock.jump(5)
+        self.recorder.tick()
+        self.assertFalse(self.recorder.entries[KEY].loaded)
+        for index in range(5):
+            self.event(9200 + index * 100, 58 - index)
+        self.assertEqual([step[3:5] for step in self.steps() if step[6]], [])
+
     def testAStepBeforeAMouseLoadsLeavesTheRowsAnEarlierRunSaved(self):
         self.event(0, 80)
         self.restart()
