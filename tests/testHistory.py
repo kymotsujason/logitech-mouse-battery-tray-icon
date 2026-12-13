@@ -895,6 +895,34 @@ class SessionTests(RecorderCase):
         self.event(13200, 37)
         self.assertEqual([(s[3], s[4]) for s in self.steps() if s[6]], [(38, 37)])
 
+    def testDropsWhileAReboundSettlesArentMeasuredAfterAFailedWrite(self):
+        self.event(0, 59)
+        self.rest(600, 9000)
+        self.event(9001, 65)
+        self.event(9100, 62)
+        self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
+        for index, percent in enumerate((58, 57, 56, 55, 54)):
+            self.event(9200 + 100 * index, percent)
+        self.assertEqual(len(self.failedQueries), 1)
+        self.assertEqual([(s[3], s[4]) for s in self.steps() if s[6]], [])
+
+    def fallBackWithAFailedWrite(self, failing):
+        self.event(0, 41)
+        self.rest(600, 9000)
+        self.event(9001, 47)
+        for index, percent in enumerate((46, 45, 44, 43, 42, 41)):
+            if (percent == failing):
+                self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
+            self.event(9100 + 100 * index, percent)
+        self.assertEqual(len(self.failedQueries), 1)
+        self.assertEqual([s[0] for s in self.sessions()], [history.DISCHARGE])
+
+    def testAReboundStillRejoinsAfterAFailedWriteOfAnEarlierDrop(self):
+        self.fallBackWithAFailedWrite(46)
+
+    def testAReboundStillRejoinsAfterAFailedWriteOfTheDropThatRejoins(self):
+        self.fallBackWithAFailedWrite(44)
+
     def testARiseThatHoldsIsStillACharge(self):
         self.event(0, 41)
         self.rest(600, 9000)

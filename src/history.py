@@ -1398,6 +1398,8 @@ class MouseEntry:
         self.queueFailed = False
         # the wake flag and source the mouse's row held when the rows waiting were first loaded, which those rows are judged with, captured once per queue and cleared when the queue saves or is dropped
         self.loadedWake = None
+        # the track as the history last took it this run, since no column holds a rise still waiting to turn out a rebound or a rejoined discharge's settle wait, which a load of the same open session takes back
+        self.committed = None
 
 
 class Recorder(QObject):
@@ -2255,9 +2257,15 @@ class Recorder(QObject):
             entry.runAfter = db.execute("select max(at) from readings where mouseId = ?", (entry.mouseId,)).fetchone()[0]
             # what happened while nothing was watching is unknown, so the first row after loading follows a gap row
             entry.needsGap = True
+            committed = entry.committed
+            if (committed is not None and committed.session is not None and track.session is not None and (committed.session.id, committed.session.startAt, committed.last) == (track.session.id, track.session.startAt, track.last)):
+                track.rebound = committed.rebound
+                track.session.settleAt = committed.session.settleAt
+                track.session.settleElapsed = committed.session.settleElapsed
         entry.runTracked = True
         track.boundary = True
         entry.track = track
+        entry.committed = track
         entry.loaded = True
         entry.pendingFlags = {}
         # the saved row's flag can be another source's, so the owner's own call from this run goes over it
@@ -2367,6 +2375,7 @@ class Recorder(QObject):
         entry.queueFailed = False
         entry.loadedWake = None
         entry.track = track
+        entry.committed = track
         if (savesSource):
             # each saved switch gets its line, while say would skip one that repeats an earlier switch in this run
             printLine("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
