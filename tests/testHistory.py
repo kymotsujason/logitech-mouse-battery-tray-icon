@@ -1266,6 +1266,15 @@ class UPowerWakeTests(RecorderCase):
         self.assertEqual(len(self.failedQueries), 1)
         self.at(4700 + history.OPEN_RETRY_SECONDS)
         self.assertEqual([(s[3], s[4], s[6]) for s in self.steps()], [(80, 79, 0), (79, 78, 0)])
+        # the save ended that queue, so the next one starts with the flag saved since
+        entry = self.recorder.entries[OTHER]
+        with self.failOpening():
+            self.upower(5400, 77)
+        self.clock.now = START + 5400 + history.WAKE_SET_SECONDS + history.OPEN_RETRY_SECONDS
+        self.failQuery(sqlite3.OperationalError("disk I/O error"), "from tracks join sessions")
+        self.recorder.tick()
+        self.assertEqual((len(self.failedQueries), len(entry.unsavedRows)), (1, 1))
+        self.assertEqual(entry.loadedWake, (True, history.SOURCE_UPOWER))
 
 
 class SourceBoundaryTests(RecorderCase):
