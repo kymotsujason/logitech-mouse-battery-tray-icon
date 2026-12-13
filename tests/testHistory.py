@@ -4851,6 +4851,17 @@ class CoarseEstimateTests(RecorderCase):
 
 
 class MonthPeakTests(RecorderCase):
+    def testACoarseMousesChargePeaksAtTheReportedLevel(self):
+        # a mouse in five point steps, charged across a gap, whose next step smooths the reading the charge saved
+        for i in range(5):
+            self.event(i * 3600, 80 - 5 * i)
+        self.marker(15000, history.ORIGIN_GAP)
+        self.event(30000, 90)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [90, None, None, True])
+        self.event(33600, 85)
+        self.assertEqual(self.sessions()[1][4], 90)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [90, None, None, True])
+
     def testAChargeEndedByAFullReportPeaksAtThatReport(self):
         self.event(0, 90, hidpp.CHARGING_CHARGING, 2)
         self.event(600, 95, hidpp.CHARGING_CHARGING, 2)

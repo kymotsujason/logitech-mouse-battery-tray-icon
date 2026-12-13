@@ -2931,8 +2931,8 @@ def smoothPercents(rows):
 def smoothRows(db, mouseId, start, end):
     rows = db.execute("select at, origin, percent, level, millivolts, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, end)).fetchall()
     smoothed = smoothPercents([(at, origin, percent, charging, power) for at, origin, percent, level, millivolts, charging, power in rows])
-    # a whole number keeps the chart's readout the same as for any other mouse
-    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts, charging) for (at, origin, percent, level, millivolts, charging, power), value in zip(rows, smoothed)]
+    # a whole number keeps the chart's readout the same as for any other mouse, and the reported percent stays last for a charge's peak
+    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts, charging, percent) for (at, origin, percent, level, millivolts, charging, power), value in zip(rows, smoothed)]
 
 
 def rowValue(percent, level, millivolts):
@@ -2971,7 +2971,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
     if (coarse):
         rows = smoothRows(db, mouseId, first, now)
     else:
-        rows = db.execute("select at, origin, percent, level, millivolts, charging from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
+        rows = db.execute("select at, origin, percent, level, millivolts, charging, percent from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
     if (peaks):
         sourceColumn = "coalesce(source, " + SESSION_START_SOURCE + ")" if sessionSource else SESSION_START_SOURCE
         # the session after a charge starts at the reading that ended it or at the charge's own end, and a charge that ended before the window still counts when that start is inside it
@@ -2997,7 +2997,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         chargedPeak = None
         arrival = None
         while (index < len(rows) and rows[index][0] < limit):
-            at, origin, percent, levelName, millivolts, charging = rows[index]
+            at, origin, percent, levelName, millivolts, charging, reported = rows[index]
             if (origin == ORIGIN_GAP):
                 # nothing is known after a gap until the next reading
                 level = None
@@ -3013,8 +3013,10 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                     # the charges are in time order too, so one the readings have passed stays behind
                     while (chargeIndex < len(charges) and chargeReach(charges[chargeIndex]) < at):
                         chargeIndex += 1
-                    if (chargeIndex < len(charges) and countsInCharge(charges[chargeIndex], at, origin, charging, at != previousAt) and (chargedPeak is None or value > rowValue(*chargedPeak))):
-                        chargedPeak = level
+                    # the peak is the level the mouse reported, as the saved charge has it, since smoothing can lift a coarse mouse's reading towards its next step
+                    peak = (reported, levelName, millivolts)
+                    if (chargeIndex < len(charges) and countsInCharge(charges[chargeIndex], at, origin, charging, at != previousAt) and (chargedPeak is None or rowValue(*peak) > rowValue(*chargedPeak))):
+                        chargedPeak = peak
                 previousAt = at
             index += 1
         seen.append(lastRead)
