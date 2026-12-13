@@ -299,6 +299,16 @@ class StoreTests(RecorderCase):
         self.assertTrue(self.recorder.available())
         self.assertIn("source", self.columns("sessions"))
 
+    def testACatchUpRetryAddsTheColumns(self):
+        with self.failingStatement(sqlite3.OperationalError("database is locked"), "drop table if exists boots") as failed:
+            self.assertFalse(self.recorder.ready())
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(self.recorder.store.canSave())
+        self.clock.now = START + history.OPEN_RETRY_SECONDS
+        self.assertTrue(self.recorder.ready())
+        self.assertTrue(self.recorder.store.sessionSource)
+        self.assertTrue(self.recorder.store.trackPercents)
+
     def testAFailedBackfillLeavesTheColumnOut(self):
         self.recorder.stop()
         legacy(self.folder, [("insert into mice (id, key, source, firstSeen) values (1, ?, 'hidpp', ?)", (KEY, START)), ("insert into sessions (mouseId, kind, startAt, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 0, 0, 0, 0)", (START,))])

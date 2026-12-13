@@ -384,7 +384,10 @@ class Store:
         if (self.monotonic() - self.catchUpAt < OPEN_RETRY_SECONDS):
             return False
         try:
-            return self.catchUp()
+            if (not self.catchUp()):
+                return False
+            self.addColumns()
+            return True
         except sqlite3.Error as error:
             self.markCorrupt(error)
             return False
