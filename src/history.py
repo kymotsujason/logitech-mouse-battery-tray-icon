@@ -1502,6 +1502,10 @@ class Recorder(QObject):
             self.noteQuiet(key, source, self.monotonic())
         if (entry is None or (entry.source is not None and entry.source != source)):
             self.dropSource(key, source)
+            # the owner left while its rows waited, and this source was the last with the key
+            if (entry is not None and entry.persist and key not in self.sources and not self.waitsToSave(entry)):
+                del self.entries[key]
+                self.schedule()
             return
         pending = entry.pending
         entry.pending = []
@@ -1719,9 +1723,10 @@ class Recorder(QObject):
                 return False
             self.claimKey(entry, source, kind, arrived)
             return True
-        other = self.sourceState(entry.key, owner)
+        # an owner that left has no state, and making one for it here would keep the key after its last source goes
+        other = self.sources[entry.key].get(owner)
         # HID++ readings are finer, so they always take the key, while UPower's take it only from an idle owner whose newest reading is older
-        if (kind == EVENT_READING and (source == SOURCE_HIDPP or (not self.inWait() and not self.isAwake(entry.key, owner) and (other.readAt is None or arrived > other.readAt)))):
+        if (kind == EVENT_READING and (source == SOURCE_HIDPP or (not self.inWait() and not self.isAwake(entry.key, owner) and (other is None or other.readAt is None or arrived > other.readAt)))):
             self.handOver(entry, source)
             return True
         if (kind == EVENT_READING):

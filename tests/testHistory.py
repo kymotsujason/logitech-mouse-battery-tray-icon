@@ -3772,6 +3772,36 @@ class RecorderTests(RecorderCase):
         self.assertIn(KEY, self.recorder.entries)
         self.assertEqual(self.rows()[-1][:3], (90, history.ORIGIN_EVENT, 50))
 
+    def removeFromBothSources(self, order):
+        # UPower's reading is older than HID++'s, so it never takes the key, and the gap waits to save
+        self.event(0, 50)
+        self.upower(10, 48)
+        self.event(20, 49)
+        self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
+        self.marker(80, history.ORIGIN_GAP)
+        for step in order:
+            if (step == "save"):
+                self.at(700)
+                self.assertEqual(self.rows()[-1][:2], (80, history.ORIGIN_GAP))
+            elif (step == history.SOURCE_UPOWER):
+                self.recorder.addMarker(KEY, history.ORIGIN_GAP, source=history.SOURCE_UPOWER)
+                self.recorder.forget(KEY, history.SOURCE_UPOWER)
+            else:
+                self.recorder.forget(KEY)
+        self.at(2000)
+        self.assertNotIn(KEY, self.recorder.sources)
+        self.assertNotIn(KEY, self.recorder.entries)
+        self.assertFalse(self.recorder.watching())
+
+    def testAMouseRemovedFromUPowerAfterItsQueueSavesGoes(self):
+        self.removeFromBothSources([history.SOURCE_HIDPP, "save", history.SOURCE_UPOWER])
+
+    def testAMouseRemovedFromUPowerBeforeItsQueueSavesGoes(self):
+        self.removeFromBothSources([history.SOURCE_HIDPP, history.SOURCE_UPOWER, "save"])
+
+    def testAMouseRemovedFromUPowerFirstGoesOnceItsQueueSaves(self):
+        self.removeFromBothSources([history.SOURCE_UPOWER, history.SOURCE_HIDPP, "save"])
+
     def testAStopSavesTheQueueOnceTheHistoryTakesSavesAgain(self):
         self.upower(0, 50)
         with self.locked():
