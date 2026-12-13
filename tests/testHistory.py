@@ -4757,29 +4757,30 @@ class SummaryTests(RecorderCase):
         self.assertEqual(history.largeStepFigures(self.database, 1, "hidpp")[1], [])
 
     def testTheChartsMonthlyEstimatesKeepTheUnscopedLargeSteps(self):
-        # twenty large steps saved under UPower and none under HID++ still mark the mouse as a large step mouse for the chart
-        session = self.addSession(history.DISCHARGE, 0, 900, source="upower")
-        for j in range(history.LARGE_STEP_COUNT):
-            self.addStep(session, history.DISCHARGE, j + 1, 10.0, 80, 75)
+        # twenty large steps saved under UPower and none under HID++ still mark the mouse as a large step mouse for the chart, and its woken whole discharge still gives the month its estimate
+        self.largeSteps(self.awakeDischarge(source="upower"))
         self.assertTrue(self.recorder.summary(KEY)["drain"]["largeSteps"])
+        self.assertEqual(self.monthDrain(), [("2027-01", 8.0)])
 
     def largeSteps(self, session, at=1):
         for j in range(history.LARGE_STEP_COUNT):
             self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
 
-    def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60, woke=True):
+    def awakeDischarge(self, endAt=36000, endPercent=60, lastPercent=60, woke=True, source="hidpp"):
         # awake from 0 to 1 h, 2 to 3 h, 5 to 6 h, and 8 to 10 h, where the level fell from 90 to 80 across the gap that ends the hour from 2 to 3 h, so neither those 10 points nor that hour count, which leaves 4 hours for the 30 points watched
-        session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent)
+        session = self.addSession(history.DISCHARGE, 0, endAt, 100, endPercent, source=source)
+        event = history.ORIGIN_UPOWER if source == "upower" else history.ORIGIN_EVENT
+        read = history.ORIGIN_UPOWER if source == "upower" else history.ORIGIN_READ
         if (woke):
             self.addReadingRow(0, history.ORIGIN_WAKE)
-        self.addReadingRow(0, percent=100)
+        self.addReadingRow(0, event, percent=100)
         self.addReadingRow(3600, history.ORIGIN_ASLEEP)
-        self.addReadingRow(7200, history.ORIGIN_READ, percent=90)
+        self.addReadingRow(7200, read, percent=90)
         self.addReadingRow(10800, history.ORIGIN_GAP)
-        self.addReadingRow(18000, percent=80)
+        self.addReadingRow(18000, event, percent=80)
         self.addReadingRow(21600, history.ORIGIN_ASLEEP)
         self.addReadingRow(28800, history.ORIGIN_WAKE)
-        self.addReadingRow(36000, percent=lastPercent)
+        self.addReadingRow(36000, event, percent=lastPercent)
         return session
 
     def monthDrain(self):
