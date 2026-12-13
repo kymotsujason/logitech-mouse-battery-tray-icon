@@ -1846,7 +1846,8 @@ class Recorder(QObject):
             if (source == SOURCE_UPOWER):
                 state = self.sourceState(key, source)
                 seen = (reading.percent, reading.level, reading.charging)
-                if (seen == state.seen):
+                # values first seen before the newest quiet point were read before the mouse slept, so the same values after it are a new reading
+                if (seen == state.seen and (state.quietAt is None or state.seenAt >= state.quietAt)):
                     compareAt = state.seenAt
                 else:
                     state.seen = seen

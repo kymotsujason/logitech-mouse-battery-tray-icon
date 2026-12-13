@@ -1436,6 +1436,21 @@ class OwnershipTests(RecorderCase):
         self.at(40)
         self.assertEqual(self.source(), "hidpp")
 
+    def testAnUnchangedUPowerReadingAfterAUPowerWakeTakesTheKeyAtTheNextHidppSleep(self):
+        self.event(0, 50)
+        self.upower(10, 55)
+        self.asleep(20, source=history.SOURCE_UPOWER)
+        self.clock.now = START + 30
+        self.recorder.addMarker(KEY, history.ORIGIN_WAKE, source=history.SOURCE_UPOWER, at=START + 30)
+        self.upower(30, 55)
+        self.assertIsNotNone(self.kept())
+        self.assertEqual(self.kept().arrived, self.clock.monotonic() - history.WAKE_SET_SECONDS)
+        self.asleep(40)
+        self.at(50)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        self.assertEqual([row[:3] for row in self.rows()[-2:]], [(40, history.ORIGIN_GAP, None), (40, history.ORIGIN_UPOWER, 55)])
+        self.assertEqual(self.source(), "upower")
+
     def testAHidppWakeMarkerDoesntTakeTheKeyButABatteryEventDoes(self):
         self.upower(0, 50)
         self.marker(100, history.ORIGIN_WAKE)
@@ -1894,6 +1909,29 @@ class StartupWaitTests(RecorderCase):
         self.at(61)
         self.assertEqual(self.uPowerRows(), [])
         self.assertIsNone(self.recorder.entries[KEY].source)
+
+    def wakeUPower(self, seconds):
+        self.clock.now = START + seconds
+        self.recorder.addMarker(KEY, history.ORIGIN_WAKE, source=history.SOURCE_UPOWER, at=START + seconds)
+        self.recorder.setWakeSupport(KEY, True, source=history.SOURCE_UPOWER)
+
+    def testAnUnchangedUPowerReadingAfterAWakeIsWrittenAtTheWaitsEnd(self):
+        self.seed("hidpp")
+        self.upower(0, 48)
+        self.asleep(10, source=history.SOURCE_UPOWER)
+        self.wakeUPower(29)
+        self.upower(30, 48)
+        self.at(61)
+        self.assertEqual((self.uPowerRows(), self.source()), ([(61, 48)], "upower"))
+
+    def testAnUnchangedUPowerReadingAfterAWakeClaimsAKeyWithNoRow(self):
+        self.upower(0, 60)
+        self.asleep(10, source=history.SOURCE_UPOWER)
+        self.wakeUPower(20)
+        self.upower(21, 60)
+        self.at(61)
+        self.assertEqual(self.recorder.entries[KEY].source, history.SOURCE_UPOWER)
+        self.assertEqual((self.uPowerRows(), self.source()), ([(61, 60)], "upower"))
 
     def testAKeySavedAsUPowerIsWrittenStraightAway(self):
         self.seed("upower")
