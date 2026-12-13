@@ -2111,7 +2111,7 @@ class Recorder(QObject):
                     track.last = Row(*last)
                 power = db.execute("select power from readings where mouseId = ? and power is not null order by at desc, seq desc limit 1", (entry.mouseId,)).fetchone()
                 track.lastPower = None if power is None else power[0]
-            track.session = self.loadOpenSession(db, entry.mouseId, saved, int(self.clock()), self.bootNow())
+            track.session = self.loadOpenSession(db, entry.mouseId, saved, int(self.clock()), self.bootNow(), entry.savedSource)
             if (saved is not None and saved.get("percents") is not None):
                 # the track's own percents were cleared at the last source boundary, which the newest readings know nothing of
                 track.percents.extend(saved["percents"])
@@ -2132,13 +2132,16 @@ class Recorder(QObject):
         # the saved row's flag can be another source's, so the owner's own call from this run goes over it
         self.applyOwnerFlag(entry)
 
-    def loadOpenSession(self, db, mouseId, saved, now, elapsed):
-        found = db.execute("select id, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
+    def loadOpenSession(self, db, mouseId, saved, now, elapsed, mouseSource):
+        sourceColumn = ", source" if self.store.sessionSource else ", null"
+        found = db.execute("select id, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred" + sourceColumn + " from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
         if (found is None):
             return None
-        sessionId, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred = found
+        sessionId, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred, source = found
         session = Session(kind, Row(startAt, ORIGIN_READ, startPercent), inferred=bool(inferred))
         session.id = sessionId
+        # the start row stands in for a reading, so the source comes from the session, or from the mouse when it saved none
+        session.source = mouseSource if source is None else source
         session.readingCount = readingCount
         session.slowCount = slowCount
         session.errorCount = errorCount

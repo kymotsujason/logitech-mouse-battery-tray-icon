@@ -1176,6 +1176,26 @@ class SourceBoundaryTests(RecorderCase):
         self.assertEqual([row[9] for row in self.sessions()], [0, 0])
         self.assertEqual(len(self.sessions()), 2)
 
+    def restart(self):
+        self.recorder.stop()
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+        return self.recorder.entryFor(KEY)
+
+    def testARestoredUPowerSessionKeepsItsSource(self):
+        self.upower(0, 40)
+        self.upower(600, 38)
+        entry = self.restart()
+        self.assertTrue(self.recorder.ensureLoaded(entry))
+        self.assertTrue(self.recorder.store.sessionSource)
+        self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
+        # a history whose sessions have no source column gives the session the mouse's saved source
+        entry = self.restart()
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+            self.assertTrue(self.recorder.ensureLoaded(entry))
+        self.assertFalse(self.recorder.store.sessionSource)
+        self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
+        self.assertEqual(len(self.sessions()), 1)
+
     def testAChargingCodeOnTheFirstRowStartsACharge(self):
         self.upower(0, 40)
         self.event(600, 41, charging=hidpp.CHARGING_CHARGING)
