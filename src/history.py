@@ -1098,7 +1098,10 @@ class Track:
         writer.insertReading(row)
         previous = self.last
         boundary = self.boundary
-        if (previous is not None and sourceOf(previous.origin) != sourceOf(row.origin)):
+        rowSource = sourceOf(row.origin)
+        # a session an older release kept open across a takeover can hold the other source's readings while it's labeled with its first one's
+        mislabeled = self.session is not None and self.session.source != rowSource
+        if ((previous is not None and sourceOf(previous.origin) != rowSource) or mislabeled):
             # the two sources measure the level their own ways, so a reading from the other one is compared with nothing, as the first after a gap is
             self.crossSource(writer)
             previous = None
@@ -2141,14 +2144,14 @@ class Recorder(QObject):
         self.applyOwnerFlag(entry)
 
     def loadOpenSession(self, db, mouseId, saved, now, elapsed, mouseSource):
-        sourceColumn = ", source" if self.store.sessionSource else ", null"
+        sourceColumn = ", coalesce(source, " + SESSION_START_SOURCE + ")" if self.store.sessionSource else ", " + SESSION_START_SOURCE
         found = db.execute("select id, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred" + sourceColumn + " from sessions where mouseId = ? and endAt is null order by id desc limit 1", (mouseId,)).fetchone()
         if (found is None):
             return None
         sessionId, kind, startAt, startPercent, readingCount, slowCount, errorCount, inferred, source = found
         session = Session(kind, Row(startAt, ORIGIN_READ, startPercent), inferred=bool(inferred))
         session.id = sessionId
-        # the start row stands in for a reading, so the source comes from the session, or from the mouse when it saved none
+        # the start row stands in for a reading, so the source comes from the session, or from the reading it started with when it saved none, and from the mouse when neither says
         session.source = mouseSource if source is None else source
         session.readingCount = readingCount
         session.slowCount = slowCount

@@ -1218,6 +1218,39 @@ class SourceBoundaryTests(RecorderCase):
         with self.db() as db:
             self.assertEqual(db.execute("select source from sessions").fetchall(), [("upower",)])
 
+    def legacyUPowerSession(self, sessionSource=True):
+        # a UPower session in a history 1.2.6 wrote, whose claim by HID++ with no reading saved hidpp for the mouse
+        self.upower(0, 49)
+        self.recorder.stop()
+        with self.db() as db:
+            if (sessionSource):
+                db.execute("update sessions set source = 'hidpp'")
+            else:
+                db.execute("alter table sessions drop column source")
+                db.execute("alter table tracks drop column percents")
+            db.execute("update mice set source = 'hidpp'")
+        self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, boottime=self.clock.boottime)
+
+    def testALegacySessionGetsTheSourceOfItsOwnReadings(self):
+        self.legacyUPowerSession(sessionSource=False)
+        self.upower(600, 48)
+        with self.db() as db:
+            self.assertEqual(db.execute("select mice.source, sessions.source, readingCount from mice join sessions on mouseId = mice.id").fetchall(), [("upower", "upower", 2)])
+
+    def testAReadingOfAnotherSourceEndsASessionLabeledWithTheOther(self):
+        self.legacyUPowerSession()
+        self.upower(600, 48)
+        with self.db() as db:
+            self.assertEqual(db.execute("select endAt - ?, source, readingCount from sessions order by id", (START,)).fetchall(), [(0, "hidpp", 1), (None, "upower", 1)])
+
+    def testARestoredSessionWithoutTheColumnTakesItsReadingsSource(self):
+        self.legacyUPowerSession(sessionSource=False)
+        entry = self.recorder.entryFor(KEY)
+        with mock.patch.object(history.Store, "addColumn", side_effect=lambda *args, **kwargs: False):
+            self.assertTrue(self.recorder.ensureLoaded(entry))
+        self.assertFalse(self.recorder.store.sessionSource)
+        self.assertEqual(entry.track.session.source, history.SOURCE_UPOWER)
+
     def testAChargingCodeOnTheFirstRowStartsACharge(self):
         self.upower(0, 40)
         self.event(600, 41, charging=hidpp.CHARGING_CHARGING)
