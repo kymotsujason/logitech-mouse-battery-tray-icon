@@ -1766,7 +1766,7 @@ class Recorder(QObject):
         entry.latestBroken = False
 
     def cantRead(self, key, pathKey=False, arrived=None):
-        # HID++ lost the mouse by a route that saves no marker, so its quiet time moves and no row is written
+        # HID++ lost the mouse by a route that saves no marker, so only its quiet time moves, though a quiet time that hands the key to UPower writes UPower's kept reading after a gap
         self.followClock()
         self.followWait()
         entry = self.entries.get(key)

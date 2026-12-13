@@ -265,8 +265,8 @@ class StoreTests(RecorderCase):
         self.assertTrue(self.recorder.store.sessionSource)
         self.assertTrue(self.recorder.store.trackPercents)
 
-    def testSavedSessionsGetTheirMousesSourceWhenTheColumnIsAdded(self):
-        # a history written before the change, with one UPower mouse and its session
+    def testASavedSessionWithNoReadingGetsItsMousesSourceWhenTheColumnIsAdded(self):
+        # a history written before the change, with one UPower mouse and a session that has no starting reading to name its source
         self.recorder.stop()
         legacy(self.folder, [("insert into mice (id, key, source, firstSeen) values (1, ?, 'upower', ?)", (KEY, START)), ("insert into sessions (mouseId, kind, startAt, readingCount, slowCount, errorCount, inferred) values (1, 0, ?, 0, 0, 0, 0)", (START,))])
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic)
@@ -2700,11 +2700,11 @@ class RecorderTests(RecorderCase):
         self.at(700)
         self.assertEqual([row[2] for row in self.rows()], [50])
 
-    def testUPowerRowsForAKeyTheSavedHistoryCallsHidppAreLeftOut(self):
+    def testUPowerRowsAreLeftOutWhenHidppReadsTheSavedHidppKeyInTheWait(self):
         self.event(0, 50)
         self.recorder.stop()
         self.recorder = history.Recorder(self.folder, self.clock, timers=False, monotonic=self.clock.monotonic, startupWait=60)
-        # the saved history calls the key HID++'s, so through the startup wait UPower's reading is kept and not written, and HID++'s search finds the mouse before the end
+        # the saved history calls the key HID++'s, so through the startup wait UPower's reading is kept and not written, and HID++'s reading before the wait ends keeps the key from UPower
         self.recorder.addReading(KEY, battery(49), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER, at=START + 10)
         self.at(40)
         self.assertEqual(([row[2] for row in self.rows()], self.recorder.entries[KEY].source), ([50, None], None))
@@ -5702,8 +5702,10 @@ class SummaryTests(RecorderCase):
             self.database.executemany("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, 0, 50, ?, 0, 0)", [(START + i * 60, i % 2) for i in range(16000)])
             self.database.executemany("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, 1, ?, ?, 50, 50, 0, 1, 0, 0, 0, 'hidpp')", [(START + i * 60, START + i * 60) for i in range(1, 16000, 2)])
         began = time.monotonic()
-        self.recorder.levels(KEY, "month")
+        slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertLess(time.monotonic() - began, 1)
+        self.assertEqual(len(slots), 60)
+        self.assertEqual({tuple(slot[1:]) for slot in slots}, {(50, None, None, False)})
 
     def testAChargedMonthSlotNamesTheChargesOwnHighestReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
@@ -5727,7 +5729,9 @@ class SummaryTests(RecorderCase):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addRoughRow(60, level="low")
         self.addSession(history.CHARGE, 2 * 60 * 60, 5 * 60 * 60, 10, 90)
-        self.addRoughRow(5 * 60 * 60, level="good")
+        # both are inside the charge, and the later one is lower by height while its name sorts after the higher one
+        self.addRoughRow(3 * 60 * 60, level="good")
+        self.addRoughRow(5 * 60 * 60, level="normal")
         self.addRoughRow(11 * 60 * 60, level="low")
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertEqual(slots[0][1:], [None, "good", None, True])
