@@ -2674,7 +2674,7 @@ def emptyRuns(slots, isEmpty):
         index = end
 
 
-def fillRecentGaps(slots, seen):
+def fillRecentGaps(slots, seen, arrived):
     # nothing watched the mouse over an empty run, mostly while the computer was off, so its level is drawn as a straight line from the last reading before to the first after
     estimated = []
     for first, after in emptyRuns(slots, lambda slot: slot[1:4] == [None, None, None]):
@@ -2683,7 +2683,8 @@ def fillRecentGaps(slots, seen):
         if (first == after):
             continue
         start = seen[first]
-        end = slots[after][1:4]
+        # the slot after the run can end higher than it started, such as after a charge, so the line heads for the first level read in it
+        end = slots[after][1:4] if arrived[after] is None else arrived[after]
         for index in range(first, after):
             share = (index - first + 1) / (after - first + 1)
             slots[index][1:4] = [blend(start[0], end[0], share), start[1], blend(start[2], end[2], share)]
@@ -2928,6 +2929,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
     lastRead = None if reading is None else tuple(reading)
     slots = []
     seen = []
+    arrived = []
     index = 0
     chargeIndex = 0
     previousAt = None
@@ -2937,6 +2939,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         # the newest slot ends at the query's own second, and a reading made during that second belongs in it
         limit = slotEnd + 1 if slot == count - 1 else slotEnd
         chargedPeak = None
+        arrival = None
         while (index < len(rows) and rows[index][0] < limit):
             at, origin, percent, levelName, millivolts, charging = rows[index]
             if (origin == ORIGIN_GAP):
@@ -2946,6 +2949,8 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 level = (percent, levelName, millivolts)
                 lastRead = level
                 value = rowValue(percent, levelName, millivolts)
+                if (arrival is None and value is not None and at >= slotStart):
+                    arrival = level
                 # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
                 if (peaks and value is not None and at >= slotStart):
                     # the charges are in time order too, so one the readings have passed stays behind
@@ -2956,6 +2961,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 previousAt = at
             index += 1
         seen.append(lastRead)
+        arrived.append(arrival)
         if (peaks):
             charged = chargedPeak is not None
         else:
@@ -2966,5 +2972,5 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
             slots.append([slotEnd, None, None, None, charged])
         else:
             slots.append([slotEnd, level[0], level[1], level[2], charged])
-    return slots, fillRecentGaps(slots, seen)
+    return slots, fillRecentGaps(slots, seen, arrived)
 

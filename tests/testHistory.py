@@ -4719,6 +4719,28 @@ class MonthPeakTests(RecorderCase):
         self.assertEqual([row[:3] for row in self.rows()], [(0, 5, 40), (600, 5, 50), (600, 4, None), (600, 0, 85)])
         self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [50, None, None, True])
 
+    def testTheMonthsEstimatesHeadForTheFirstReadingAfterTheGap(self):
+        self.event(0, 30)
+        self.marker(60, history.ORIGIN_GAP)
+        self.event(130000, 28)
+        self.event(131000, 29, hidpp.CHARGING_CHARGING, 2)
+        self.event(135000, 95, hidpp.CHARGING_CHARGING, 2)
+        self.at(140000)
+        levels = self.recorder.levels(KEY, "month")
+        self.assertEqual(levels["estimated"], [56, 57, 58])
+        self.assertEqual([slot[1] for slot in levels["slots"][-4:]], [30, 29, 29, 95])
+
+    def testTheWeeksEstimatesHeadForTheFirstReadingAfterTheGap(self):
+        self.event(0, 30)
+        self.marker(60, history.ORIGIN_GAP)
+        self.event(28900, 28)
+        self.event(29000, 29, hidpp.CHARGING_CHARGING, 2)
+        self.event(31000, 60, hidpp.CHARGING_CHARGING, 2)
+        self.at(31600)
+        levels = self.recorder.levels(KEY, "week")
+        self.assertEqual(levels["estimated"], [79, 80, 81, 82])
+        self.assertEqual([slot[1] for slot in levels["slots"][-5:]], [30, 29, 29, 28, 60])
+
 
 class SmoothTests(unittest.TestCase):
     def testAStepFallsEvenlyOverTheTimeTheMouseWasAwake(self):
