@@ -2,6 +2,18 @@
 
 This file lists the changes in each release of Mouse Battery, newest first.
 
+## 1.2.7, 2026-12-13
+
+### Changed
+
+- The 30 day level chart draws each half day as a bar at the level it ended on, the same as the 24 hour and 7 day charts, and a half day with a charge stands at the highest level read in it, so a charge reaches its real height.
+
+### Fixed
+
+- A mouse whose readings move between Mouse Battery's own service and UPower, such as a PRO X Wireless after a kernel or driver change, keeps getting a history from whichever of them reads it. Before, its history stopped once its readings came from UPower. Charges, battery steps, and the wear check never compare a reading from one with a reading from the other.
+- When the history can't be saved for a while, such as on a full disk, the battery service keeps the changes it couldn't save in memory and saves them in order once it can, up to 1000 changes per mouse, and the system journal says what was left out.
+- The 7 and 30 day charts of a mouse that reports its battery in millivolts are drawn in millivolts even before the mouse's first live reading comes in.
+
 ## 1.2.6, 2026-12-08
 
 ### Added
