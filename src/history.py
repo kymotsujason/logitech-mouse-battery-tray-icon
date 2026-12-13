@@ -1527,7 +1527,7 @@ class Recorder(QObject):
         if (not self.available()):
             raise HistoryUnavailable()
         try:
-            levels = readLevels(self.store.db, key, rangeName, self.clock())
+            levels = readLevels(self.store.db, key, rangeName, self.clock(), self.store.sessionSource)
         except sqlite3.Error as error:
             if (isCorruption(error)):
                 self.markCorrupt(error)
@@ -2631,7 +2631,7 @@ def addDischargeEstimates(monthly, estimates):
     monthly.sort(key=lambda entry: entry["month"])
 
 
-def readLevels(db, key, rangeName, now):
+def readLevels(db, key, rangeName, now, sessionSource=False):
     # estimated lists the slots filled in across a stretch nothing watched, in a field of its own so a window from before it still reads the slots
     levels = {"version": LEVELS_VERSION, "key": key, "range": rangeName, "slots": [], "estimated": []}
     found = db.execute("select id, firstSeen from mice where key = ?", (key,)).fetchone()
@@ -2643,7 +2643,7 @@ def readLevels(db, key, rangeName, now):
     coarse = isCoarse(db, mouseId)
     if (rangeName not in SPAN_RANGES):
         # a month slot is half a day, long enough that a charge's level has mostly fallen back by its end
-        levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse, peaks=rangeName == "month")
+        levels["slots"], levels["estimated"] = recentSlots(db, mouseId, now, count, seconds, coarse, peaks=rangeName == "month", sessionSource=sessionSource)
         return levels
     if (seconds is None):
         levels["slots"] = spanSlots(db, mouseId, monthEdges(firstSeen, now)[-count:])
@@ -2876,7 +2876,7 @@ def smoothRows(db, mouseId, start, end):
     rows = db.execute("select at, origin, percent, level, millivolts, charging, power from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, end)).fetchall()
     smoothed = smoothPercents([(at, origin, percent, charging, power) for at, origin, percent, level, millivolts, charging, power in rows])
     # a whole number keeps the chart's readout the same as for any other mouse
-    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts) for (at, origin, percent, level, millivolts, charging, power), value in zip(rows, smoothed)]
+    return [(at, origin, percent if value is None else math.floor(value + 0.5), level, millivolts, charging) for (at, origin, percent, level, millivolts, charging, power), value in zip(rows, smoothed)]
 
 
 def rowValue(percent, level, millivolts):
@@ -2888,7 +2888,26 @@ def rowValue(percent, level, millivolts):
     return millivolts
 
 
-def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False, peaks=False):
+def chargeReach(charge):
+    startAt, endAt, source, nextStart = charge
+    # a charge ends at its own last reading, while the reading that ended it starts the session after it
+    if (nextStart is not None and nextStart > endAt):
+        return nextStart
+    return endAt
+
+
+def countsInCharge(charge, at, origin, charging, firstInSecond):
+    startAt, endAt, source, nextStart = charge
+    # the two sources measure the level their own ways, so a reading from the other one, such as one just after a handover, isn't this charge's
+    if (source is not None and sourceOf(origin) != source):
+        return False
+    if (startAt < at <= endAt):
+        return True
+    # a full report ends the charge it finishes, and the level it reports is where that charge got to
+    return charging == hidpp.CHARGING_FULL and firstInSecond and nextStart is not None and nextStart > endAt and at == nextStart
+
+
+def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=False, peaks=False, sessionSource=False):
     start = now - count * seconds
     first = start - SMOOTH_LOOKBACK_SECONDS if coarse else start
     # a gap before the window means nothing is known at its start, the same as a gap inside it
@@ -2896,8 +2915,13 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
     if (coarse):
         rows = smoothRows(db, mouseId, first, now)
     else:
-        rows = db.execute("select at, origin, percent, level, millivolts from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
-    charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
+        rows = db.execute("select at, origin, percent, level, millivolts, charging from readings where mouseId = ? and at >= ? and at <= ? order by at, seq", (mouseId, start, now)).fetchall()
+    if (peaks):
+        sourceColumn = "coalesce(source, " + SESSION_START_SOURCE + ")" if sessionSource else SESSION_START_SOURCE
+        # the session after a charge starts at the reading that ended it
+        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", (select later.startAt from sessions later where later.mouseId = sessions.mouseId and later.startAt >= sessions.endAt and later.id > sessions.id order by later.startAt, later.id limit 1) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ? order by startAt, id", (now, mouseId, now, start)).fetchall()
+    else:
+        charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
     # the last level read, even across a gap, which is where a stretch nothing watched starts from
     reading = db.execute("select percent, level, millivolts from readings where mouseId = ? and at < ? and origin in (0, 1, 5) order by at desc, seq desc limit 1", (mouseId, first)).fetchone()
@@ -2905,6 +2929,8 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
     slots = []
     seen = []
     index = 0
+    chargeIndex = 0
+    previousAt = None
     for slot in range(count):
         slotStart = start + slot * seconds
         slotEnd = slotStart + seconds
@@ -2912,7 +2938,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         limit = slotEnd + 1 if slot == count - 1 else slotEnd
         chargedPeak = None
         while (index < len(rows) and rows[index][0] < limit):
-            at, origin, percent, levelName, millivolts = rows[index]
+            at, origin, percent, levelName, millivolts, charging = rows[index]
             if (origin == ORIGIN_GAP):
                 # nothing is known after a gap until the next reading
                 level = None
@@ -2921,13 +2947,19 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 lastRead = level
                 value = rowValue(percent, levelName, millivolts)
                 # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
-                if (peaks and value is not None and at >= slotStart and any(chargeStart < at <= chargeEnd for chargeStart, chargeEnd in charges) and (chargedPeak is None or value > rowValue(*chargedPeak))):
-                    chargedPeak = level
+                if (peaks and value is not None and at >= slotStart):
+                    # the charges are in time order too, so one the readings have passed stays behind
+                    while (chargeIndex < len(charges) and chargeReach(charges[chargeIndex]) < at):
+                        chargeIndex += 1
+                    if (chargeIndex < len(charges) and countsInCharge(charges[chargeIndex], at, origin, charging, at != previousAt) and (chargedPeak is None or value > rowValue(*chargedPeak))):
+                        chargedPeak = level
+                previousAt = at
             index += 1
-        charged = any(chargeStart < limit and chargeEnd > slotStart for chargeStart, chargeEnd in charges)
         seen.append(lastRead)
         if (peaks):
             charged = chargedPeak is not None
+        else:
+            charged = any(chargeStart < limit and chargeEnd > slotStart for chargeStart, chargeEnd in charges)
         if (peaks and charged):
             slots.append([slotEnd, chargedPeak[0], chargedPeak[1], chargedPeak[2], charged])
         elif (level is None):

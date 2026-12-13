@@ -4685,6 +4685,41 @@ class CoarseEstimateTests(RecorderCase):
         self.assertEqual(self.estimates(), {})
 
 
+class MonthPeakTests(RecorderCase):
+    def testAChargeEndedByAFullReportPeaksAtThatReport(self):
+        self.event(0, 90, hidpp.CHARGING_CHARGING, 2)
+        self.event(600, 95, hidpp.CHARGING_CHARGING, 2)
+        self.event(1200, 100, hidpp.CHARGING_FULL, 2)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [100, None, None, True])
+        # the full report still starts the discharge after the charge
+        self.assertEqual([session[:3] for session in self.sessions()], [(history.CHARGE, 0, 600), (history.DISCHARGE, 1200, None)])
+
+    def testAChargeOfOneReadingEndedByAFullReportStaysCharged(self):
+        self.event(0, 90, hidpp.CHARGING_CHARGING, 2)
+        self.event(600, 100, hidpp.CHARGING_FULL, 2)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [100, None, None, True])
+
+    def testAChargeEndedByADischargeReportKeepsItsOwnPeak(self):
+        self.event(0, 80, hidpp.CHARGING_CHARGING, 2)
+        self.event(600, 85, hidpp.CHARGING_CHARGING, 2)
+        self.event(1200, 90, hidpp.CHARGING_DISCHARGING, 0)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [85, None, None, True])
+
+    def testAFullReportFromTheOtherSourceDoesntPeakAUPowerCharge(self):
+        self.upower(0, 40, hidpp.CHARGING_CHARGING)
+        self.upower(600, 50, hidpp.CHARGING_CHARGING)
+        self.event(1200, 100, hidpp.CHARGING_FULL, 2)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [50, None, None, True])
+
+    def testAHandoverInAChargesLastSecondDoesntPeakIt(self):
+        self.upower(0, 40, hidpp.CHARGING_CHARGING)
+        self.at(600)
+        self.recorder.addReading(KEY, battery(50, hidpp.CHARGING_CHARGING), history.ORIGIN_UPOWER, source=history.SOURCE_UPOWER)
+        self.event(600.5, 85)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, 5, 40), (600, 5, 50), (600, 4, None), (600, 0, 85)])
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [50, None, None, True])
+
+
 class SmoothTests(unittest.TestCase):
     def testAStepFallsEvenlyOverTheTimeTheMouseWasAwake(self):
         rows = [(0, history.ORIGIN_EVENT, 90, 0, 0), (3600, history.ORIGIN_EVENT, 85, 0, 0), (5400, history.ORIGIN_READ, 85, 0, 0), (7200, history.ORIGIN_EVENT, 80, 0, 0)]
@@ -5553,6 +5588,16 @@ class SummaryTests(RecorderCase):
         self.addReadingRow(first - START + 2000, percent=80, charging=1)
         slots, estimated = history.recentSlots(self.database, 1, now, 60, halfDay, coarse=True, peaks=True)
         self.assertEqual(slots[0][1:], [80, None, None, True])
+
+    def testAMonthReadWithManyChargesStaysQuick(self):
+        self.clock.now = START + 30 * 24 * 60 * 60
+        # a charging code that flips each minute saves a charge with one reading for every other reading
+        with self.recorder.store.transaction():
+            self.database.executemany("insert into readings (mouseId, at, seq, percent, charging, power, origin) values (1, ?, 0, 50, ?, 0, 0)", [(START + i * 60, i % 2) for i in range(16000)])
+            self.database.executemany("insert into sessions (mouseId, kind, startAt, endAt, startPercent, endPercent, power, readingCount, slowCount, errorCount, inferred, source) values (1, 1, ?, ?, 50, 50, 0, 1, 0, 0, 0, 'hidpp')", [(START + i * 60, START + i * 60) for i in range(1, 16000, 2)])
+        began = time.monotonic()
+        self.recorder.levels(KEY, "month")
+        self.assertLess(time.monotonic() - began, 1)
 
     def testAChargedMonthSlotNamesTheChargesOwnHighestReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
