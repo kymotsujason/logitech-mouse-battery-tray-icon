@@ -55,6 +55,8 @@ PANE_MIN_WIDTH = MARGIN + ICON_SIZE + 12 + 120 + 12 + HEALTH_WIDTH + MARGIN
 FETCH_GAP_SECONDS = 30
 # the service writes a UPower reading once its wake set wait is over, and holds a change of the percent alone until HOLD_SECONDS after its last write, so a fetch after a change waits out both and a bit for the GetAll each side makes
 UPOWER_SETTLE_SECONDS = history.WAKE_SET_SECONDS + history.HOLD_SECONDS + 3
+# the service holds UPower's readings up to a minute at startup, so a reading that hasn't shown yet is asked for again this many times
+UPOWER_ASKS = 4
 STALE_SLOT_SECONDS = 2 * 60 * 60
 # a reply's newest slot ends at the moment the service answered, so one this far past the clock means the clock was set back since
 CLOCK_BACK_SECONDS = 5 * 60
@@ -1719,13 +1721,14 @@ class HistoryWindow(QWidget):
 
     def askAgainIfBehind(self, key, reply):
         mouse = next((each for each in self.mouseList.mice if each.key == key), None)
-        # the service leaves UPower's rows out of a mouse it saves over HID++, whose revision tells when its history changed
-        if (mouse is None or mouse.upowerPath is None or not mouse.readFromUPower or mouse.reading is None or reply.summary.get("source") == history.SOURCE_HIDPP):
+        if (mouse is None or mouse.upowerPath is None or not mouse.readFromUPower or mouse.reading is None):
             return
-        if (reply.newestLevel == (mouse.reading.percent, mouse.reading.level) or self.upowerAskedAgain.get(key) == mouse.reading):
+        asked = self.upowerAskedAgain.get(key)
+        count = asked[1] if (asked is not None and asked[0] == mouse.reading) else 0
+        if (reply.newestLevel == (mouse.reading.percent, mouse.reading.level) or count >= UPOWER_ASKS):
             return
         # a UPower mouse's saves come with no revision, and a reply that ends on another level was asked for before the service saved the reading the tray holds, after a change or a service start the window may not have been there to see
-        self.upowerAskedAgain[key] = mouse.reading
+        self.upowerAskedAgain[key] = (mouse.reading, count + 1)
         self.upowerChangedAt[key] = max(self.upowerChangedAt.get(key, reply.askedAt), reply.askedAt)
 
     def fillSidebar(self, keys):

@@ -442,36 +442,69 @@ class WindowTests(WindowCase):
         late.refresh()
         self.assertEqual(self.watcher.asked, ["02bc524c"])
 
-    def testAReadingTheServiceNeverSavesIsAskedForOnceMore(self):
-        # a full history or a spent write budget can keep the reading out for good, so each reading costs at most one more ask
+    def testAReadingTheServiceNeverSavesIsAskedForFourMoreTimes(self):
+        # a full history or a spent write budget can keep the reading out for good, and a start holds it up to a minute, so each reading costs at most UPOWER_ASKS more asks
         late = self.upowerWindow(heardAgo=10 * historyWindow.UPOWER_SETTLE_SECONDS)
         self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62), None)
         late.open()
-        for _ in range(3):
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
             self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
             late.refresh()
-        self.assertEqual(len(self.watcher.asked), 2)
-        # a change the window saw gets its own ask after the settle time and one more
+        asks = 1 + historyWindow.UPOWER_ASKS
+        self.assertEqual(len(self.watcher.asked), asks)
+        # a change the window saw gets its own ask after the settle time and the same count again
         self.upowerChange(reading=hidpp.BatteryReading(60, 0))
-        for _ in range(3):
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
             self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
             late.refresh()
-        self.assertEqual(len(self.watcher.asked), 4)
+        asks += 1 + historyWindow.UPOWER_ASKS
+        self.assertEqual(len(self.watcher.asked), asks)
         # and so does a service start, since the new service may save what the old one left out
         self.watcher.serviceRestarted.emit()
-        for _ in range(3):
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
             self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
             late.refresh()
-        self.assertEqual(len(self.watcher.asked), 6)
+        asks += 1 + historyWindow.UPOWER_ASKS
+        self.assertEqual(len(self.watcher.asked), asks)
 
-    def testAHistorySavedOverHidppIsntAskedForTheUPowerReading(self):
-        # the service leaves UPower's rows out of a mouse it reads over HID++, so its history never shows them
+    def testAUPowerReadMouseIsAskedAgainWhateverTheRepliesSource(self):
         late = self.upowerWindow(heardAgo=10 * historyWindow.UPOWER_SETTLE_SECONDS)
         self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62, source=history.SOURCE_HIDPP), None)
         late.open()
         self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
         late.refresh()
-        self.assertEqual(len(self.watcher.asked), 1)
+        self.assertEqual(len(self.watcher.asked), 2)
+        # the asking stops once a reply's level matches the reading
+        self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 61, source=history.SOURCE_HIDPP), None)
+        self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
+        late.refresh()
+        self.assertEqual(len(self.watcher.asked), 3)
+        for _ in range(3):
+            self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
+            late.refresh()
+        self.assertEqual(len(self.watcher.asked), 3)
+
+    def testAWindowBuiltAfterTheChangeStartsAtACountOfZero(self):
+        late = self.upowerWindow(heardAgo=10 * historyWindow.UPOWER_SETTLE_SECONDS)
+        self.assertEqual(late.upowerAskedAgain, {})
+        self.watcher.answers["02bc524c"] = (self.upowerReply("02bc524c", 62), None)
+        late.open()
+        self.assertEqual(late.upowerAskedAgain["02bc524c"][1], 1)
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
+            self.passTime(late, historyWindow.FETCH_GAP_SECONDS)
+            late.refresh()
+        self.assertEqual(late.upowerAskedAgain["02bc524c"][1], historyWindow.UPOWER_ASKS)
+        # a window built after the same change knows nothing of the first one's asks
+        other = historyWindow.HistoryWindow(self.mouseList, self.watcher, self.upower, self.folder, None, tray.mouseLine, tray.iconStateFor)
+        self.addCleanup(sip.delete, other)
+        self.addCleanup(other.close)
+        self.assertEqual(other.upowerAskedAgain, {})
+        before = len(self.watcher.asked)
+        other.open()
+        for _ in range(historyWindow.UPOWER_ASKS + 2):
+            self.passTime(other, historyWindow.FETCH_GAP_SECONDS)
+            other.refresh()
+        self.assertEqual(len(self.watcher.asked) - before, 1 + historyWindow.UPOWER_ASKS)
 
     def testAUPowerRefreshThatLeavesTheReadingAloneIsntAChange(self):
         window = self.opened(entry())
