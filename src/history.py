@@ -29,6 +29,8 @@ HOLD_SECONDS = 10
 # the hold already keeps a change of percent alone to one row per 10 s, so this only bites on codes, power, and markers that flood in
 WRITE_BURST = 30
 WRITE_REFILL_SECONDS = HOLD_SECONDS
+# the rows memory keeps for a mouse while the history can't take them, which bounds both the memory and the one transaction that saves them
+UNSAVED_ROWS = 1000
 # measured on the X3 on 2026-10-09: one cable charge rose a point every few seconds for about a minute before it settled, and a full reading on going from the cable to the pad counted down to the real level within about 20 s
 CHARGE_SETTLE_SECONDS = 2 * 60
 DISCHARGE_SETTLE_SECONDS = 60
@@ -1377,12 +1379,10 @@ class MouseEntry:
         self.runTracked = False
         self.runSince = None
         self.runAfter = None
-        # the newest reading memory took that the database doesn't have, which the retry saves, since an unchanged reading never reaches a write
-        self.unsaved = None
-        # set when unsaved is only the level a reopen carries over, which the database already has
-        self.unsavedCopy = False
-        # a marker the database didn't take, which goes in after the unsaved reading so the boundary stays after it
-        self.unsavedMarker = None
+        # the rows memory took that the database didn't, in the order they came, which go in ahead of anything newer once it takes saves again
+        self.unsavedRows = []
+        # the level a reopen carries over, which the database already has, so only the timer saves it and nothing counts it lost
+        self.carried = None
         self.retryAt = None
 
 
@@ -1464,9 +1464,8 @@ class Recorder(QObject):
         entry.loaded = False
         entry.needsGap = True
         # the level is carried only into a reopened history, since after a failed transaction on the same file the copy would save a row the database already has
-        if (keepLevel and entry.unsaved is None and entry.unsavedMarker is None and not entry.track.boundary and entry.track.last is not None):
-            entry.unsaved = entry.track.last
-            entry.unsavedCopy = True
+        if (keepLevel and not entry.unsavedRows and entry.carried is None and not entry.track.boundary and entry.track.last is not None):
+            entry.carried = entry.track.last
 
     def entryFor(self, key, pathKey=False):
         entry = self.entries.get(key)
@@ -1498,7 +1497,7 @@ class Recorder(QObject):
             self.schedule()
             return
         # a flag change or a row the database hasn't taken yet would be lost, so that entry stays for the retry, unless no save ever will or the mouse has no row to save it to
-        if ((entry.pendingFlags or entry.unsaved is not None or entry.unsavedMarker is not None) and entry.persist and entry.mouseId is not None and self.store is not None and not self.store.neverOpens()):
+        if ((entry.pendingFlags or entry.unsavedRows or entry.carried is not None) and entry.persist and entry.mouseId is not None and self.store is not None and not self.store.neverOpens()):
             self.schedule()
             return
         del self.entries[key]
@@ -1568,9 +1567,8 @@ class Recorder(QObject):
                 entry.held = None
                 entry.latest = None
                 entry.latestBroken = True
-                entry.unsaved = None
-                entry.unsavedCopy = False
-                entry.unsavedMarker = None
+                entry.unsavedRows = []
+                entry.carried = None
             entry.source = SOURCE_HIDPP
             return True
         if (entry.source == SOURCE_HIDPP):
@@ -1723,18 +1721,15 @@ class Recorder(QObject):
             self.process(entry, row)
         self.flushHeld(entry)
         # the level a reload carries is already saved, so it's never saved again under the old owner
-        if (entry.unsavedCopy):
-            entry.unsaved = None
-            entry.unsavedCopy = False
+        entry.carried = None
         # the old owner's rows and wake flag the database didn't take are tried once more while it still owns the key, since a retry after the gap would save them as the new owner's
-        if (entry.unsaved is not None or entry.unsavedMarker is not None or "wakeSupport" in entry.pendingFlags):
+        if (entry.unsavedRows or "wakeSupport" in entry.pendingFlags):
             self.retrySave(entry, self.monotonic())
-        # a reading still unsaved can't go in after the new owner's rows without breaking their order, so it's dropped
-        if (entry.unsaved is not None and not entry.unsavedCopy):
-            printLine("Mouse " + hidpp.escapedText(entry.key) + " lost a row the history didn't take when it moved to " + source)
-        entry.unsaved = None
-        entry.unsavedCopy = False
-        entry.unsavedMarker = None
+        # rows still unsaved can't go in after the new owner's rows without breaking their order, so they're dropped
+        if (entry.unsavedRows):
+            count = len(entry.unsavedRows)
+            printLine("Mouse " + hidpp.escapedText(entry.key) + " lost " + ("a row" if count == 1 else str(count) + " rows") + " the history didn't take when it moved to " + source)
+        entry.unsavedRows = []
         # the wake flag belongs to the source that sent it, while reports on its own are about the mouse
         entry.pendingFlags.pop("wakeSupport", None)
         entry.source = source
@@ -1903,10 +1898,9 @@ class Recorder(QObject):
         entry.pending = [replace(row, at=row.at + moved) for row in entry.pending]
         if (entry.held is not None):
             entry.held = replace(entry.held, at=entry.held.at + moved)
-        if (entry.unsaved is not None):
-            entry.unsaved = replace(entry.unsaved, at=entry.unsaved.at + moved)
-        if (entry.unsavedMarker is not None):
-            entry.unsavedMarker = replace(entry.unsavedMarker, at=entry.unsavedMarker.at + moved)
+        entry.unsavedRows = [replace(row, at=row.at + moved) for row in entry.unsavedRows]
+        if (entry.carried is not None):
+            entry.carried = replace(entry.carried, at=entry.carried.at + moved)
         if (not entry.loaded or not entry.runTracked or entry.runSince is None):
             return
         since = entry.runSince
@@ -2000,45 +1994,27 @@ class Recorder(QObject):
 
     def waitsToSave(self, entry):
         # a mouse the new mice budget left out saves its flags with its next reading, so only a mouse with a row is retried for flags alone
-        return entry.persist and (entry.unsaved is not None or entry.unsavedMarker is not None or (bool(entry.pendingFlags) and entry.mouseId is not None))
+        return entry.persist and (bool(entry.unsavedRows) or entry.carried is not None or (bool(entry.pendingFlags) and entry.mouseId is not None))
 
     def retrySave(self, entry, now):
-        # a mouse whose readings don't change never reaches a write, so its row is saved here once the history takes saves again
         entry.retryAt = now + OPEN_RETRY_SECONDS
-        reading = entry.unsaved
-        marker = entry.unsavedMarker
-        copy = entry.unsavedCopy
+        # loading saves the rows memory holds first, in the order they came
         if (not self.ensureLoaded(entry)):
             return
-        if (reading is None and marker is None):
+        copy = entry.carried
+        if (copy is None):
             self.saveFlags(entry)
             return
+        # a mouse whose readings don't change never reaches a write, so the level a reopen carries is saved here
         try:
-            newest = newestRow(self.store.db, entry.mouseId)
+            dated = self.datedRows(entry, [copy])
         except sqlite3.Error as error:
             self.writeFailed(entry, error)
             return
-        first = reading if reading is not None else marker
-        if (newest is not None):
-            # the reopen's gap can go in after the row, and the level memory still holds goes after it, though never after now, since a row saved while the clock was ahead can be newer
-            at = min(newest[0], int(self.clock()))
-            if (at > first.at):
-                first = replace(first, at=at)
-                if (newest == (at, ORIGIN_GAP)):
-                    entry.needsGap = False
-        entry.unsaved = None
-        entry.unsavedCopy = False
-        entry.unsavedMarker = None
-        self.write(entry, first)
-        if (reading is None):
-            return
-        if (entry.unsaved is not None):
-            # the reading went back to memory, so the marker waits behind it again
-            entry.unsavedCopy = copy
-            entry.unsavedMarker = marker
-            return
-        if (marker is not None):
-            self.write(entry, replace(marker, at=max(marker.at, first.at)))
+        if (not self.commit(entry, dated)):
+            # the copy goes back to where it waited, never into the rows, since the database already has it
+            self.unload(entry)
+            entry.carried = copy
 
     def watching(self):
         # a machine with no mouse in the history has nothing to keep a heartbeat for
@@ -2125,7 +2101,54 @@ class Recorder(QObject):
             self.load(entry)
         except sqlite3.Error as error:
             self.writeFailed(entry, error)
-        return entry.loaded
+        if (not entry.loaded):
+            return False
+        return self.saveUnsaved(entry)
+
+    def saveUnsaved(self, entry):
+        rows = entry.unsavedRows
+        if (not rows):
+            return True
+        try:
+            dated = self.datedRows(entry, rows)
+        except sqlite3.Error as error:
+            self.writeFailed(entry, error)
+            self.holdUnsaved(entry, rows)
+            return False
+        if (self.commit(entry, dated)):
+            return True
+        self.holdUnsaved(entry, rows)
+        return False
+
+    def datedRows(self, entry, rows):
+        # the reopen's gap can go in ahead of the first row, though never after now, since a row saved while the clock was ahead can be newer, and no row goes in before the one ahead of it
+        newest = newestRow(self.store.db, entry.mouseId)
+        first = rows[0]
+        if (newest is not None):
+            at = min(newest[0], int(self.clock()))
+            if (at > first.at):
+                first = replace(first, at=at)
+                if (newest == (at, ORIGIN_GAP)):
+                    entry.needsGap = False
+        dated = [first]
+        for row in rows[1:]:
+            dated.append(row if row.at >= dated[-1].at else replace(row, at=dated[-1].at))
+        return dated
+
+    def holdUnsaved(self, entry, rows):
+        # the track load made holds only what the database has, so memory takes the rows again in order, and its wake, sleep, gap, charge, and flag state match a save that worked
+        self.unload(entry)
+        track = entry.track.copy()
+        writer = NullWriter()
+        for row in rows:
+            self.apply(track, row, writer)
+        flagChanged = (track.reportsItselfSince is None) != (entry.track.reportsItselfSince is None)
+        if (flagChanged):
+            entry.pendingFlags["reportsItselfSince"] = track.reportsItselfSince
+        entry.track = track
+        entry.unsavedRows = rows
+        if (flagChanged):
+            self.changed.emit(entry.key)
 
     def load(self, entry):
         db = self.store.db
@@ -2238,70 +2261,69 @@ class Recorder(QObject):
         if (rowSource is not None and rowSource != entry.source):
             return
         # the level a reload carries is already saved, so a marker never puts it in again ahead of itself
-        if (row.origin in MARKER_ORIGINS and entry.unsavedCopy):
-            entry.unsaved = None
-            entry.unsavedCopy = False
-        # a newer reading takes the place of one the database didn't take, while a marker has no level to stand in for it, so that reading and any marker behind it go in first
-        if (entry.unsavedMarker is not None or (row.origin in MARKER_ORIGINS and entry.unsaved is not None)):
-            self.retrySave(entry, self.monotonic())
-            if (entry.unsaved is not None or entry.unsavedMarker is not None):
-                self.keepInMemory(entry, row)
-                return
-        saving = self.ensureLoaded(entry)
-        if (saving and not self.takeBudget(entry)):
+        if (row.origin in MARKER_ORIGINS):
+            entry.carried = None
+        # loading saves the rows memory holds first, so this one goes in after them
+        if (not self.ensureLoaded(entry)):
+            self.keepInMemory(entry, row)
+            return
+        if (not self.takeBudget(entry)):
             # a row left out is handled like a failed write, so the next one saved follows a gap and nothing across it counts as whole
             entry.needsGap = True
             self.store.say("Mouse " + hidpp.escapedText(entry.key) + " sent more changes than the history saves, so some were left out", FAILED_BUDGET + entry.key)
             return
-        if (saving):
-            try:
-                with self.store.transaction() as db:
-                    writer = DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents)
-                    if (entry.nameChanged):
-                        db.execute("update mice set name = ? where id = ?", (entry.name, entry.mouseId))
-                    self.writeFlags(db, entry)
-                    # only a reading saves a new source, so a claim with nothing but a marker or a flag leaves the saved one, and the flag goes with it since it's that source's own
-                    savesSource = rowSource is not None and entry.savedSource != entry.source
-                    savedFlag = entry.track.wakeSupport
-                    if (savesSource):
-                        db.execute("update mice set source = ?, wakeSupport = ? where id = ?", (entry.source, int(savedFlag), entry.mouseId))
-                    track = entry.track.copy()
-                    if (entry.needsGap and row.origin != ORIGIN_GAP):
-                        track.applyMarker(Row(row.at, ORIGIN_GAP, elapsed=row.elapsed), writer)
+        if (not self.commit(entry, [row])):
+            self.keepInMemory(entry, row)
+
+    def commit(self, entry, rows):
+        try:
+            with self.store.transaction() as db:
+                writer = DbWriter(db, entry.mouseId, self.store.sessionSource, self.store.trackPercents)
+                if (entry.nameChanged):
+                    db.execute("update mice set name = ? where id = ?", (entry.name, entry.mouseId))
+                self.writeFlags(db, entry)
+                # only a reading saves a new source, so a claim with nothing but a marker or a flag leaves the saved one, and the flag goes with it since it's that source's own
+                savesSource = any(sourceOf(row.origin) is not None for row in rows) and entry.savedSource != entry.source
+                savedFlag = entry.track.wakeSupport
+                if (savesSource):
+                    db.execute("update mice set source = ?, wakeSupport = ? where id = ?", (entry.source, int(savedFlag), entry.mouseId))
+                track = entry.track.copy()
+                if (entry.needsGap and rows[0].origin != ORIGIN_GAP):
+                    track.applyMarker(Row(rows[0].at, ORIGIN_GAP, elapsed=rows[0].elapsed), writer)
+                for row in rows:
                     self.apply(track, row, writer)
-                    writer.saveTrack(track, row)
-            except sqlite3.Error as error:
-                # the rollback undid the database, so the row goes to memory as it would with the history closed, and a newer reading is compared with it instead of with a level the mouse already left
-                self.writeFailed(entry, error)
-                self.keepInMemory(entry, row)
-                return
-            entry.needsGap = False
-            entry.nameChanged = False
-            if ("wakeSupport" in entry.pendingFlags):
-                entry.savedWakeSupport = bool(entry.pendingFlags["wakeSupport"])
-            entry.pendingFlags = {}
-            entry.unsaved = None
-            entry.unsavedCopy = False
-            entry.unsavedMarker = None
-            entry.retryAt = None
-            entry.track = track
-            if (savesSource):
-                # each saved switch gets its line, while say would skip one that repeats an earlier switch in this run
-                printLine("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
-                entry.savedSource = entry.source
-                entry.savedWakeSupport = bool(savedFlag)
-            if (entry.runTracked):
-                entry.runSince = row.at if entry.runSince is None else min(entry.runSince, row.at)
-                entry.runTracked = entry.runAfter is None or entry.runSince > entry.runAfter
-            self.revisions += 1
-            entry.revision = self.revisions
-            # only a budget back to full counts as over, so a slow flood that keeps nibbling at it can't fill the journal with pairs of lines
-            if (entry.budget >= WRITE_BURST - 1):
-                self.store.works(FAILED_BUDGET + entry.key, "Mouse " + hidpp.escapedText(entry.key) + "'s changes are saved again")
+                writer.saveTrack(track, rows[-1])
+        except sqlite3.Error as error:
+            # the rollback undid the database, so the caller keeps the rows in memory as it would with the history closed
+            self.writeFailed(entry, error)
+            return False
+        entry.needsGap = False
+        entry.nameChanged = False
+        if ("wakeSupport" in entry.pendingFlags):
+            entry.savedWakeSupport = bool(entry.pendingFlags["wakeSupport"])
+        entry.pendingFlags = {}
+        entry.unsavedRows = []
+        entry.carried = None
+        entry.retryAt = None
+        entry.track = track
+        if (savesSource):
+            # each saved switch gets its line, while say would skip one that repeats an earlier switch in this run
+            printLine("Mouse " + hidpp.escapedText(entry.key) + "'s history now comes from " + entry.source + " instead of " + entry.savedSource)
+            entry.savedSource = entry.source
+            entry.savedWakeSupport = bool(savedFlag)
+        if (entry.runTracked):
+            earliest = min(row.at for row in rows)
+            entry.runSince = earliest if entry.runSince is None else min(entry.runSince, earliest)
+            entry.runTracked = entry.runAfter is None or entry.runSince > entry.runAfter
+        self.revisions += 1
+        entry.revision = self.revisions
+        # only a budget back to full counts as over, so a slow flood that keeps nibbling at it can't fill the journal with pairs of lines
+        if (entry.budget >= WRITE_BURST - 1):
+            self.store.works(FAILED_BUDGET + entry.key, "Mouse " + hidpp.escapedText(entry.key) + "'s changes are saved again")
+        for row in rows:
             self.noteWrite(entry, row)
-            self.changed.emit(entry.key)
-            return
-        self.keepInMemory(entry, row)
+        self.changed.emit(entry.key)
+        return True
 
     def keepInMemory(self, entry, row):
         if (entry.persist and entry.loaded):
@@ -2321,21 +2343,33 @@ class Recorder(QObject):
             self.changed.emit(entry.key)
 
     def queueUnsaved(self, entry, row):
-        if (row.origin in MARKER_ORIGINS):
-            if (entry.unsavedCopy):
-                entry.unsaved = None
-                entry.unsavedCopy = False
-            # a gap already waiting is the stronger boundary
-            if (entry.unsavedMarker is None or entry.unsavedMarker.origin != ORIGIN_GAP):
-                entry.unsavedMarker = row
+        # a newer row takes the place of the level a reload carries, which the database already has
+        entry.carried = None
+        # a history that won't open this run saves nothing, so nothing is kept for it
+        if (self.store is None or self.store.neverOpens()):
+            entry.unsavedRows = []
             return
-        # with a reading and a marker both waiting, a third row stays in memory only, since it can't go in ahead of the marker
-        if (entry.unsaved is not None and not entry.unsavedCopy and entry.unsavedMarker is not None):
-            return
-        # a marker waiting alone gives way to the gap the next saved row follows
-        entry.unsaved = row
-        entry.unsavedCopy = False
-        entry.unsavedMarker = None
+        entry.unsavedRows.append(row)
+        if (len(entry.unsavedRows) > UNSAVED_ROWS):
+            self.trimUnsaved(entry)
+
+    def trimUnsaved(self, entry):
+        rows = entry.unsavedRows
+        previous = None
+        for index, row in enumerate(rows):
+            if (row.origin == ORIGIN_GAP):
+                previous = None
+            elif (row.origin not in MARKER_ORIGINS):
+                # a reading that repeats the one before it across a sleep or a wake, with another marker after it, adds only to the count, since the reading after it follows a boundary either way
+                if (previous is not None and not differs(row, previous) and index + 1 < len(rows) and rows[index + 1].origin in MARKER_ORIGINS):
+                    del rows[index]
+                    return
+                previous = row
+        # nothing repeats, so the rest of the outage is saved as a gap, which counts none of it as awake
+        rows.pop()
+        if (rows[-1].origin != ORIGIN_GAP):
+            rows[-1] = Row(rows[-1].at, ORIGIN_GAP, elapsed=rows[-1].elapsed)
+        self.store.say("Mouse " + hidpp.escapedText(entry.key) + " sent more changes than memory keeps while the history isn't saving, so the rest are left out after a gap", FAILED_SAVE)
 
     def takeNewMouse(self):
         now = self.monotonic()
