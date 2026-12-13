@@ -173,6 +173,7 @@ class RecorderCase(unittest.TestCase):
         self.assertTrue(self.recorder.available())
         real = self.recorder.store.db
         failed = []
+        self.failedQueries = failed
 
         class FailingDb:
             def execute(self, sql, *args):
@@ -827,8 +828,10 @@ class SessionTests(RecorderCase):
             self.marker(610, history.ORIGIN_WAKE)
         self.at(1300)
         self.event(1400, 50)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47), (610, history.ORIGIN_WAKE, None), (1400, history.ORIGIN_EVENT, 50)])
         self.assertEqual([session[0] for session in self.sessions()], [history.DISCHARGE])
         self.assertEqual(self.sessions()[0][9], 0)
+        self.assertEqual(self.sessions()[0][6], 3)
         self.assertEqual(self.steps(), [])
 
     def testAChargeDoneWhileAsleepIsSavedByItsEnds(self):
@@ -1563,24 +1566,41 @@ class OwnershipTests(RecorderCase):
         self.failQuery(sqlite3.OperationalError("full"), "insert into readings")
         self.marker(600, history.ORIGIN_GAP)
         self.recorder.forget(KEY)
+        self.assertEqual(len(self.failedQueries), 1)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50)])
         self.at(7200)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None)])
         self.assertEqual(self.sessions()[0][6], 1)
         self.assertIsNone(self.recorder.levels(KEY, "day")["slots"][-1][1])
 
-    def testAGapBeforeForgetWhoseReadingIsNeverSavedSaysItWasLost(self):
+    def testAReadingStillUnsavedAtAHandoverSaysItWasLost(self):
         self.event(0, 50)
         with self.locked():
             self.event(600, 47)
             self.upower(700, 45)
             self.marker(710, history.ORIGIN_GAP)
+            entry = self.recorder.entries[KEY]
+            self.assertEqual((entry.unsaved.origin, entry.unsavedMarker.origin), (history.ORIGIN_EVENT, history.ORIGIN_GAP))
             self.recorder.forget(KEY)
         self.assertIn("Mouse " + KEY + " lost a row the history didn't take when it moved to upower", self.errors.getvalue())
+
+    def testAGapTheHistoryCouldntTakeGoesInAfterItsReadingAtAHandover(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+            self.marker(710, history.ORIGIN_GAP)
+        self.recorder.forget(KEY)
+        self.assertEqual([row[2] for row in self.rows()], [50, None, 47, None, None, 45])
+        self.assertEqual([row[1] for row in self.rows()], [history.ORIGIN_EVENT, history.ORIGIN_GAP, history.ORIGIN_EVENT, history.ORIGIN_GAP, history.ORIGIN_GAP, history.ORIGIN_UPOWER])
+        self.assertNotIn("lost a row", self.errors.getvalue())
 
     def testAMarkerSavesTheNewOwnersUnsavedReadingAndItsSource(self):
         self.upower(0, 50)
         self.failQuery(sqlite3.OperationalError("full"), "update mice set source")
         self.event(600, 48)
+        self.assertEqual(len(self.failedQueries), 1)
+        self.assertEqual(self.source(), "upower")
         self.marker(700, history.ORIGIN_GAP)
         self.recorder.forget(KEY)
         self.at(1400)
@@ -2422,6 +2442,61 @@ class ClockFrameTests(RecorderCase):
         self.event(600 - 60 * 60, 79)
         self.assertEqual([row[:3] for row in self.rows() if row[1] != history.ORIGIN_GAP], [(600 - 3600, 0, 79), (0, 0, 80)])
 
+    def failedStep(self, seconds):
+        self.clock.jump(seconds)
+        self.failQuery(sqlite3.OperationalError("full"), "update readings set at")
+        self.recorder.tick()
+        self.assertEqual(len(self.failedQueries), 1)
+
+    def readingRows(self):
+        return [row[:3] for row in self.rows() if row[1] in history.READING_ORIGINS]
+
+    def testAFailedStepNeverSavesTheSavedReadingAgainAheadOfAGap(self):
+        self.event(0, 50)
+        self.failedStep(3600)
+        self.marker(3650, history.ORIGIN_GAP)
+        self.at(7200)
+        self.assertEqual(self.readingRows(), [(0, history.ORIGIN_EVENT, 50)])
+        self.assertEqual(self.sessions()[0][6], 1)
+
+    def testAFailedStepNeverSavesTheSavedReadingAgainAheadOfASleep(self):
+        self.event(0, 50)
+        self.failedStep(3600)
+        self.asleep(3650)
+        self.at(7200)
+        self.assertEqual(self.readingRows(), [(0, history.ORIGIN_EVENT, 50)])
+        self.assertEqual(self.sessions()[0][6], 1)
+
+    def testAFailedStepNeverSavesTheSavedReadingAgainOnTheTimer(self):
+        for i in range(4):
+            self.event(i * 60, 40 + i, hidpp.CHARGING_SLOW, 1)
+        self.failedStep(30)
+        self.at(7200)
+        self.assertEqual(len(self.readingRows()), 4)
+        self.assertEqual(self.sessions()[0][6:8], (4, 4))
+
+    def testAFailedStepBeforeAHandoverLosesNothing(self):
+        self.event(0, 50)
+        self.upower(70, 45)
+        self.clock.jump(5)
+        with self.locked():
+            self.recorder.cantRead(KEY)
+        self.at(700)
+        self.assertNotIn("lost a row", self.errors.getvalue())
+        self.assertEqual(self.readingRows(), [(0, history.ORIGIN_EVENT, 50), (77, history.ORIGIN_UPOWER, 45)])
+        self.assertEqual(self.sessions()[0][6], 1)
+
+    def testAFailedStepBeforeASleepThatHandsOverNeverSavesTheChargeAgain(self):
+        self.event(0, 80, 1, 2)
+        self.upower(10, 60)
+        self.clock.jump(3600)
+        with self.locked():
+            self.recorder.tick()
+        self.asleep(3700)
+        self.assertEqual(self.readingRows(), [(0, history.ORIGIN_EVENT, 80), (3700, history.ORIGIN_UPOWER, 60)])
+        self.assertEqual(self.sessions()[0][6], 1)
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [60, None, None, False])
+
     def testAStepBeforeAMouseLoadsLeavesTheRowsAnEarlierRunSaved(self):
         self.event(0, 80)
         self.restart()
@@ -3129,14 +3204,22 @@ class RecorderTests(RecorderCase):
         self.assertEqual([row[:4] for row in self.rows()], [(0, history.ORIGIN_EVENT, 80, 0), (1900, history.ORIGIN_GAP, None, None), (1900, history.ORIGIN_EVENT, 80, 0)])
         self.assertEqual(self.recorder.summary(KEY)["open"]["kind"], history.DISCHARGE)
 
-    def testAnAwakeReadingAfterASleepThatFailedToSaveKeepsTheMouseAwake(self):
+    def testASleepThatFailedToSaveGoesInAheadOfTheNextReading(self):
         self.recorder.setWakeSupport(KEY, True)
         self.event(0, 80)
         with self.failOnce(sqlite3.OperationalError("database or disk is full")):
             self.marker(1800, history.ORIGIN_ASLEEP)
         self.event(1900, 80)
         self.at(1902 + history.OPEN_RETRY_SECONDS)
-        self.assertFalse(self.recorder.entries[KEY].track.asleep)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 80), (1800, history.ORIGIN_GAP, None), (1800, history.ORIGIN_ASLEEP, None), (1900, history.ORIGIN_EVENT, 80)])
+
+    def testASleepStillUnsavedAtTheNextReadingNeverGoesInAfterIt(self):
+        self.recorder.setWakeSupport(KEY, True)
+        self.event(0, 80)
+        with self.locked():
+            self.marker(1800, history.ORIGIN_ASLEEP)
+            self.event(1900, 80)
+        self.at(1902 + history.OPEN_RETRY_SECONDS)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 80), (1900, history.ORIGIN_GAP, None), (1900, history.ORIGIN_EVENT, 80)])
 
     def testAFlagThatFailedToSaveIsSavedOnTheRetryWaitAfterItsMouseLeaves(self):
@@ -4883,6 +4966,30 @@ class SummaryTests(RecorderCase):
             session = self.addSession(history.DISCHARGE, i * 1000, i * 1000 + 900)
             for j in range(3):
                 self.addStep(session, history.DISCHARGE, i * 1000 + j + 1, minutes(i), fromPercent - j, fromPercent - j - 1)
+
+    def chargeThenSleep(self, lockedThrough):
+        self.discharges(12, lambda i: 30 if i < 10 else 15, 79)
+        self.event(14000, 80)
+        with self.locked():
+            self.event(17600, 80, 1, 2)
+            if (lockedThrough):
+                self.asleep(17610)
+        if (not lockedThrough):
+            self.asleep(17610)
+        self.at(18300)
+        self.marker(19000, history.ORIGIN_WAKE)
+        for i in range(6):
+            self.event(19001 + i * 60, 81 - i)
+
+    def testAChargingReadingAndASleepTheHistoryCouldntTakeKeepTheCharge(self):
+        self.chargeThenSleep(True)
+        self.assertEqual([row for row in self.rows() if 17600 <= row[0] <= 17610], [(17600, history.ORIGIN_GAP, None, None, None), (17600, history.ORIGIN_EVENT, 80, 1, 2), (17610, history.ORIGIN_ASLEEP, None, None, None)])
+        self.assertIn(history.CHARGE, [session[0] for session in self.sessions()])
+        self.assertEqual(self.recorder.summary(KEY)["drain"]["buckets"][0]["earlyLast"], [30.0, 30.0, 30.0])
+
+    def testAChargingReadingTheHistoryCouldntTakeAloneKeepsTheCharge(self):
+        self.chargeThenSleep(False)
+        self.assertEqual(self.recorder.summary(KEY)["drain"]["buckets"][0]["earlyLast"], [30.0, 30.0, 30.0])
 
     def testTheSummarySaysWhetherWakesAreVisible(self):
         self.assertTrue(self.recorder.summary(KEY)["wakesVisible"])
