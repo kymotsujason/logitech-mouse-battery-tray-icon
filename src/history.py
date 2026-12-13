@@ -1693,7 +1693,10 @@ class Recorder(QObject):
         for row in pending:
             self.process(entry, row)
         self.flushHeld(entry)
-        # a retry after the gap would save the old owner's level as the new owner's
+        # the old owner's row the database didn't take is tried once more while it still owns the key, since a retry after the gap would save it as the new owner's
+        if (entry.unsaved is not None):
+            self.retrySave(entry, self.monotonic())
+        # a row still unsaved can't go in after the new owner's rows without breaking their order, so it's dropped
         entry.unsaved = None
         # the wake flag belongs to the source that sent it, while reports on its own are about the mouse
         entry.pendingFlags.pop("wakeSupport", None)

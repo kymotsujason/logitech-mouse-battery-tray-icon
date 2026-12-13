@@ -1364,6 +1364,27 @@ class OwnershipTests(RecorderCase):
         self.recorder.cantRead(KEY)
         self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (3, history.ORIGIN_EVENT, 49), (7, history.ORIGIN_GAP, None), (7, history.ORIGIN_UPOWER, 48)])
 
+    def testAHandoverSavesTheOldOwnersUnsavedRowFirst(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+        self.clock.now = START + 710
+        self.recorder.forget(KEY)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (600, history.ORIGIN_GAP, None), (600, history.ORIGIN_EVENT, 47), (710, history.ORIGIN_GAP, None), (710, history.ORIGIN_UPOWER, 45)])
+        self.assertEqual(self.source(), "upower")
+
+    def testAHandoverDropsTheOldOwnersRowWhenItStillCantBeSaved(self):
+        self.event(0, 50)
+        with self.locked():
+            self.event(600, 47)
+            self.upower(700, 45)
+            self.clock.now = START + 710
+            self.recorder.forget(KEY)
+        self.at(710 + history.OPEN_RETRY_SECONDS)
+        self.assertEqual([row[:3] for row in self.rows()], [(0, history.ORIGIN_EVENT, 50), (710, history.ORIGIN_GAP, None), (710, history.ORIGIN_UPOWER, 45)])
+        self.assertEqual(self.source(), "upower")
+
     def testTheFirstRowAfterAHandoverIsWrittenEvenAtTheSameLevel(self):
         self.upower(0, 50)
         self.event(600, 50)
