@@ -2372,7 +2372,7 @@ def bucketEntry(bucket, figures):
 
 
 def emptyHistory(key):
-    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "chargeProfile": []}
+    return {"version": HISTORY_VERSION, "key": key, "name": None, "source": None, "firstSeen": None, "reportsItself": False, "wakeSupport": False, "wakesVisible": True, "open": None, "drain": {"buckets": bucketEntries([], drainBucket, DRAIN_BUCKETS), "largeSteps": False, "wearLargeSteps": False}, "charge": [], "lastCharge": None, "lastError": None, "monthly": [], "sessionColumns": list(SESSION_COLUMNS), "sessions": [], "recent": [], "recentEstimated": [], "chargeProfile": []}
 
 
 def readSummary(db, entry, key, now, sessionSource=False):
@@ -2410,8 +2410,8 @@ def readSummary(db, entry, key, now, sessionSource=False):
     largeSteps = len(sizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in sizes)
     wearSizes = [moved for (moved,) in db.execute("select fromPercent - toPercent from steps where mouseId = ? and kind = 0" + scope + " order by at desc, seq desc limit ?", (mouseId,) + scopeArgs + (LARGE_STEP_COUNT,))]
     wearLargeSteps = len(wearSizes) == LARGE_STEP_COUNT and all(moved >= LARGE_STEP for moved in wearSizes)
-    # the chart's estimates and the Health card's step size lines are about the mouse's own steps, whichever source saw them
-    summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": largeSteps}
+    # the chart's estimates and the Health card's step size lines are about the mouse's own steps, whichever source saw them, while the wear lines say their figures are estimates from the saved source's steps
+    summary["drain"] = {"buckets": bucketEntries(drops, drainBucket, DRAIN_BUCKETS), "largeSteps": largeSteps, "wearLargeSteps": wearLargeSteps}
     rises = db.execute("select sessions.power, steps.session, steps.fromPercent, steps.minutesPerPercent from steps join sessions on sessions.id = steps.session where steps.mouseId = ? and steps.kind = 1 and steps.unbroken = 1 and steps.fromPercent >= 20 and steps.toPercent <= 80" + scope + " order by steps.session, steps.at, steps.seq", (mouseId,) + scopeArgs).fetchall()
     powers = []
     for power, sessionId, fromPercent, minutes in rises:

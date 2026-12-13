@@ -175,9 +175,15 @@ def drainMessage(summary, reading, hasUse):
     if (line is not None):
         return line
     line = learningLine(summary, hasUse)
-    if (summary["drain"].get("largeSteps")):
+    if (wearLargeSteps(summary)):
         return Line(LEARNING, LARGE_STEPS_LEAD + line.text.removeprefix("Still learning. "))
     return line
+
+
+def wearLargeSteps(summary):
+    # an older service's summary has no flag scoped to the saved source, so the unscoped one stands in
+    drain = summary["drain"]
+    return drain.get("wearLargeSteps", drain.get("largeSteps"))
 
 
 def learningLine(summary, hasUse):
@@ -269,7 +275,8 @@ def healthLines(summary, reading, now):
         lines.append(message)
     lines = lines[:3]
     # the estimate wording goes on after the lines are chosen, since an alert or the three line limit can drop the learning line that carries it
-    if (summary["drain"].get("largeSteps") and not any(line.text.startswith(LARGE_STEPS_LEAD) or line.text in CAPABILITY_TEXTS for line in lines)):
+    # the use line's estimates follow the unscoped flag, so either one keeps the wording
+    if ((wearLargeSteps(summary) or summary["drain"].get("largeSteps")) and not any(line.text.startswith(LARGE_STEPS_LEAD) or line.text in CAPABILITY_TEXTS for line in lines)):
         for index, line in enumerate(lines):
             if (line.kind != ALERT):
                 lines[index] = Line(line.kind, LARGE_STEPS_LEAD + line.text)

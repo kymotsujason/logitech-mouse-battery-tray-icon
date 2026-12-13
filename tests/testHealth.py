@@ -221,6 +221,16 @@ class LineTests(unittest.TestCase):
         self.assertEqual(kind, health.DRAIN)
         self.assertTrue(text.startswith(health.LARGE_STEPS_LEAD + "A charge lasts about 20% less"))
 
+    def testTheWearLinesFollowTheSavedSourcesLargeSteps(self):
+        learning = summary(drain={"buckets": [bucket(top, sessions=3) for top in (80, 70, 60, 50, 40, 30)], "largeSteps": False, "wearLargeSteps": True})
+        self.assertEqual(self.lines(learning)[0], [(health.LEARNING, "This mouse reports its level in large steps, so its figures are estimates. The first wear check needs about 9 more charges.")])
+        good = summary(drain={"buckets": readyBuckets((80, 70, 60), 30.0, (30.0, 30.0, 30.0)), "largeSteps": False, "wearLargeSteps": True})
+        self.assertEqual(self.lines(good)[0], [(health.GOOD, health.LARGE_STEPS_LEAD + health.GOOD_TEXT)])
+
+    def testAFineWearCheckLeavesTheLearningLineAsItIs(self):
+        learning = summary(drain={"buckets": [bucket(top, sessions=3) for top in (80, 70, 60, 50, 40, 30)], "largeSteps": False, "wearLargeSteps": False})
+        self.assertEqual(self.lines(learning)[0], [(health.LEARNING, "Still learning. The first wear check needs about 9 more charges.")])
+
     def testTheEstimateWordingSurvivesAnAlertAndTheLineLimit(self):
         monthly = [{"month": "2026-10", "drain": 25.0, "charge": [[2, 0.42]], "drained": 0, "sessions": 1}]
         lastCharge = {"kind": 1, "startAt": NOW - 3600, "endAt": NOW, "startPercent": 20, "endPercent": 100, "power": 2, "readingCount": 40, "slowCount": 0, "errorCount": 0, "inferred": 0}

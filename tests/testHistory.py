@@ -5126,6 +5126,17 @@ class SummaryTests(RecorderCase):
         self.assertTrue(self.recorder.summary(KEY)["drain"]["largeSteps"])
         self.assertEqual(self.monthDrain(), [("2027-01", 8.0)])
 
+    def testTheWearCheckGetsItsOwnLargeStepsFlagAfterAFineDrop(self):
+        # coarse HID++ discharges, then a fine UPower drop and a return to HID++, so the newest steps of both sources aren't all large while HID++'s own still are
+        for i in range(12):
+            self.largeSteps(self.stepDischarge((85, 80, 75, 70, 65, 60, 55, 50), i * 40000), 1 + i * 40000)
+        self.recorder.setWakeSupport(KEY, True)
+        self.upower(500000, 52)
+        self.upower(501000, 51)
+        self.event(502000, 50)
+        drain = self.recorder.summary(KEY)["drain"]
+        self.assertEqual((drain["largeSteps"], drain["wearLargeSteps"]), (False, True))
+
     def largeSteps(self, session, at=1):
         for j in range(history.LARGE_STEP_COUNT):
             self.addStep(session, history.DISCHARGE, at + j, 60.0, 100 - 5 * (j % 18), 95 - 5 * (j % 18), unbroken=0)
