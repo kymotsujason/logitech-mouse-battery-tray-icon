@@ -2597,7 +2597,8 @@ class ClockFrameTests(RecorderCase):
         self.asleep(3700)
         self.assertEqual(self.readingRows(), [(0, history.ORIGIN_EVENT, 80), (3700, history.ORIGIN_UPOWER, 60)])
         self.assertEqual(self.sessions()[0][6], 1)
-        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [60, None, None, False])
+        # the month's half day peaks at the charge's own reading, so the day's newest slot is the one that shows where it ended
+        self.assertEqual(self.recorder.levels(KEY, "day")["slots"][-1][1:], [60, None, None, False])
 
     def testAStepBeforeAMouseLoadsLeavesTheRowsAnEarlierRunSaved(self):
         self.event(0, 80)
@@ -5082,6 +5083,60 @@ class MonthPeakTests(RecorderCase):
         self.assertEqual(self.sessions()[1][4], 90)
         self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [90, None, None, True])
 
+    def coarseChargeAcrossAGap(self, chargeAt, dropAt, now):
+        for i in range(5):
+            self.event(i * 3600, 80 - 5 * i)
+        self.marker(15000, history.ORIGIN_GAP)
+        self.event(chargeAt, 90)
+        self.event(dropAt, 85)
+        self.at(now)
+        return [(slot[1], slot[4]) for slot in self.recorder.levels(KEY, "month")["slots"] if slot[1] is not None]
+
+    def testTheHalfDaysAfterACoarseChargeNeverRiseAboveItsReportedLevel(self):
+        slots = self.coarseChargeAcrossAGap(30000, 120000, 125000)
+        self.assertIn((90, True), slots)
+        self.assertLessEqual(max(value for value, charged in slots), 90)
+
+    def testTheHalfDaysBeforeACoarseChargeNeverRiseAboveItsReportedLevel(self):
+        slots = self.coarseChargeAcrossAGap(600000, 603600, 604000)
+        self.assertEqual(slots[-1], (90, True))
+        self.assertLessEqual(max(value for value, charged in slots), 90)
+
+    def testAnInferredChargeOfOneReadingMarksItsHalfDay(self):
+        self.event(0, 40)
+        self.event(600, 65)
+        self.event(4200, 64)
+        # the charge started and ended at its only reading, which the next drop ended
+        self.assertEqual(self.sessions()[1][:3] + self.sessions()[1][6:7], (history.CHARGE, 600, 600, 1))
+        self.assertEqual(self.recorder.levels(KEY, "month")["slots"][-1][1:], [65, None, None, True])
+
+    def testAChargeAcrossARestLeavesTheReadingBeforeItOut(self):
+        # the charge saved across the rest starts at the discharge's last reading and counts none of its own
+        self.event(0, 40)
+        self.marker(600, history.ORIGIN_GAP)
+        self.event(60000, 80)
+        self.assertEqual(self.sessions()[1][:2] + self.sessions()[1][6:7], (history.CHARGE, 0, 0))
+        slots = self.recorder.levels(KEY, "month")["slots"]
+        self.assertEqual([slot[1:] for slot in slots if slot[4]], [[80, None, None, True]])
+
+    def testAGapBetweenAPercentAndARoughLevelIsLeftEmpty(self):
+        self.upower(0, 56)
+        self.at(3600)
+        self.recorder.addMarker(KEY, history.ORIGIN_GAP, source=history.SOURCE_UPOWER)
+        self.recorder.forget(KEY, source=history.SOURCE_UPOWER)
+        self.event(100000, None, level="good")
+        levels = self.recorder.levels(KEY, "month")
+        self.assertEqual(levels["estimated"], [])
+        self.assertEqual(levels["slots"][-1][1:4], [None, "good", None])
+
+    def testAGapBetweenARoughLevelAndAPercentCarriesTheLevel(self):
+        self.event(0, None, level="good")
+        self.marker(3600, history.ORIGIN_GAP)
+        self.event(100000, 56)
+        levels = self.recorder.levels(KEY, "month")
+        self.assertNotEqual(levels["estimated"], [])
+        self.assertEqual({tuple(levels["slots"][index][1:4]) for index in levels["estimated"]}, {(None, "good", None)})
+
     def testARangeWhoseReadingsEndInAGapSaysItHasReadings(self):
         self.event(0, 60)
         self.event(10800, 55)
@@ -6147,7 +6202,8 @@ class SummaryTests(RecorderCase):
         self.assertLess(time.monotonic() - began, 1)
         self.assertEqual(len(slots), 60)
         charged = (end + 600) // (12 * 60 * 60)
-        self.assertEqual({tuple(slot[1:]) for slot in slots[:charged]}, {(50, None, None, False)})
+        # each of the many charges counts the reading it started at
+        self.assertEqual({tuple(slot[1:]) for slot in slots[:charged]}, {(50, None, None, True)})
         self.assertEqual(slots[charged][1:], [80, None, None, True])
         self.assertEqual({tuple(slot[1:]) for slot in slots[charged + 1:]}, {(80, None, None, False)})
 
@@ -6164,8 +6220,9 @@ class SummaryTests(RecorderCase):
         self.clock.now = START + 30 * 24 * 60 * 60
         halfDay = 12 * 60 * 60
         self.addReadingRow(60, percent=40)
-        self.addSession(history.CHARGE, 60, 2 * halfDay + 100, 40, 95, inferred=1)
         self.addReadingRow(2 * halfDay + 100, percent=95)
+        # saved after both readings, so it counts none, as the recorder saves a charge across a rest
+        self.addSession(history.CHARGE, 60, 2 * halfDay + 100, 40, 95, inferred=1)
         slots = self.recorder.levels(KEY, "month")["slots"]
         self.assertEqual([slot[1:] for slot in slots[:3]], [[40, None, None, False], [40, None, None, False], [95, None, None, True]])
 

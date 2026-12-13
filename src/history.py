@@ -2783,7 +2783,11 @@ def fillRecentGaps(slots, seen, arrived):
         end = slots[after][1:4] if arrived[after] is None else arrived[after]
         for index in range(first, after):
             share = (index - first + 1) / (after - first + 1)
-            slots[index][1:4] = [blend(start[0], end[0], share), start[1], blend(start[2], end[2], share)]
+            values = [blend(start[0], end[0], share), start[1], blend(start[2], end[2], share)]
+            # a percent at one end and a rough level at the other give no line to draw, so the slot stays empty
+            if (values == [None, None, None]):
+                continue
+            slots[index][1:4] = values
             estimated.append(index)
     return estimated
 
@@ -2987,7 +2991,7 @@ def rowValue(percent, level, millivolts):
 
 
 def chargeReach(charge):
-    startAt, endAt, source, nextStart = charge
+    startAt, endAt, source, nextStart, readingCount = charge
     # a charge ends at its own last reading, while the reading that ended it starts the session after it
     if (nextStart is not None and nextStart > endAt):
         return nextStart
@@ -2995,11 +2999,14 @@ def chargeReach(charge):
 
 
 def countsInCharge(charge, at, origin, charging, firstInSecond):
-    startAt, endAt, source, nextStart = charge
+    startAt, endAt, source, nextStart, readingCount = charge
     # the two sources measure the level their own ways, so a reading from the other one, such as one just after a handover, isn't this charge's
     if (source is not None and sourceOf(origin) != source):
         return False
     if (startAt < at <= endAt):
+        return True
+    # a charge a reading started counts that reading, while one saved across a rest starts at the reading before the rest and counts none
+    if (at == startAt and readingCount > 0):
         return True
     # a full report ends the charge it finishes, and the level it reports is where that charge got to
     return charging == hidpp.CHARGING_FULL and firstInSecond and nextStart is not None and nextStart > endAt and at == nextStart
@@ -3018,7 +3025,7 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
         sourceColumn = "coalesce(source, " + SESSION_START_SOURCE + ")" if sessionSource else SESSION_START_SOURCE
         # the session after a charge starts at the reading that ended it or at the charge's own end, and a charge that ended before the window still counts when that start is inside it
         nextStart = "(select later.startAt from sessions later where later.mouseId = sessions.mouseId and later.startAt >= sessions.endAt and later.id > sessions.id order by later.startAt, later.id limit 1)"
-        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", " + nextStart + " from sessions where mouseId = ? and kind = 1 and (coalesce(endAt, ?) >= ? or " + nextStart + " >= ?) order by startAt, id", (now, mouseId, now, start, start)).fetchall()
+        charges = db.execute("select startAt, coalesce(endAt, ?), " + sourceColumn + ", " + nextStart + ", readingCount from sessions where mouseId = ? and kind = 1 and (coalesce(endAt, ?) >= ? or " + nextStart + " >= ?) order by startAt, id", (now, mouseId, now, start, start)).fetchall()
     else:
         charges = db.execute("select startAt, coalesce(endAt, ?) from sessions where mouseId = ? and kind = 1 and coalesce(endAt, ?) >= ?", (now, mouseId, now, start)).fetchall()
     level = None if before is None or before[0] == ORIGIN_GAP else before[1:]
@@ -3045,20 +3052,25 @@ def recentSlots(db, mouseId, now, count=SLOTS, seconds=SLOT_SECONDS, coarse=Fals
                 level = None
             elif (origin in READING_ORIGINS):
                 value = rowValue(percent, levelName, millivolts)
-                if (value is not None):
-                    level = (percent, levelName, millivolts)
-                    lastRead = level
-                    if (arrival is None and at >= slotStart):
-                        arrival = level
+                counted = False
                 # a month slot's peak is its own readings inside a charge, so the lookback rows and a reading from before the charge started can't be named as its result
                 if (peaks and value is not None and at >= slotStart):
                     # the charges are in time order too, so one the readings have passed stays behind
                     while (chargeIndex < len(charges) and chargeReach(charges[chargeIndex]) < at):
                         chargeIndex += 1
-                    # the peak is the level the mouse reported, as the saved charge has it, since smoothing can lift a coarse mouse's reading towards its next step
-                    peak = (reported, levelName, millivolts)
-                    if (chargeIndex < len(charges) and countsInCharge(charges[chargeIndex], at, origin, charging, at != previousAt) and (chargedPeak is None or rowValue(*peak) > rowValue(*chargedPeak))):
-                        chargedPeak = peak
+                    # a charge a reading started can begin in the second the charge before it reaches, so each charge begun by then is asked
+                    probe = chargeIndex
+                    while (not counted and probe < len(charges) and charges[probe][0] <= at):
+                        counted = countsInCharge(charges[probe], at, origin, charging, at != previousAt)
+                        probe += 1
+                if (value is not None):
+                    # a reading in a charge keeps the level the mouse reported, as the saved charge has it, since smoothing can lift a coarse mouse's reading towards its next step, and the slots around it are drawn from it too
+                    level = (reported, levelName, millivolts) if counted else (percent, levelName, millivolts)
+                    lastRead = level
+                    if (arrival is None and at >= slotStart):
+                        arrival = level
+                if (counted and (chargedPeak is None or rowValue(*level) > rowValue(*chargedPeak))):
+                    chargedPeak = level
                 previousAt = at
             index += 1
         seen.append(lastRead)
