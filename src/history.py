@@ -1573,8 +1573,6 @@ class Recorder(QObject):
                 entry.held = None
                 entry.latest = None
                 entry.latestBroken = True
-                entry.unsavedRows = []
-                entry.carried = None
             entry.source = SOURCE_HIDPP
             return True
         if (entry.source == SOURCE_HIDPP):

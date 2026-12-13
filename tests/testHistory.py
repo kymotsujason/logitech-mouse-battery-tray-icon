@@ -549,13 +549,15 @@ class StoreTests(RecorderCase):
         with self.assertRaises(history.HistoryUnavailable):
             self.recorder.levels(KEY, "week")
 
-    def testCorruptionFoundByAWriteDropsTheRowAndStopsTheHistory(self):
+    def testCorruptionFoundByAWriteStopsTheHistoryAndKeepsTheRowForTheReopen(self):
         self.event(0, 50)
         self.failQuery(corruption(), "insert into readings")
         self.event(1800, 49)
         self.assertEqual([row[:3] for row in self.rows()], [(0, 0, 50)])
         self.assertFalse(self.recorder.entries[KEY].loaded)
         self.assertStoppedForCorruption()
+        self.at(2500)
+        self.assertEqual([row[:3] for row in self.rows() if row[1] in history.READING_ORIGINS].count((1800, history.ORIGIN_EVENT, 49)), 1)
 
     def testCorruptionFoundLoadingAMouseStopsTheHistory(self):
         self.event(0, 50)
@@ -3512,7 +3514,8 @@ class RecorderTests(RecorderCase):
         self.marker(590, history.ORIGIN_GAP)
         self.event(590, 70, 1, origin=history.ORIGIN_READ)
         self.at(600)
-        self.assertIn((590, history.ORIGIN_READ, 70, 1, 0), self.rows())
+        self.assertEqual(self.rows(), [(590, history.ORIGIN_GAP, None, None, None), (590, history.ORIGIN_READ, 70, 1, 0)])
+        self.assertEqual([session[:2] + session[6:7] for session in self.sessions()], [(history.CHARGE, 590, 1)])
 
     def queueChanges(self, count):
         # each reading differs from the one before, so none of them repeats
@@ -6149,7 +6152,7 @@ class SummaryTests(RecorderCase):
         # the week's first slot after the reading holds the gap too, so its run starts from that reading
         self.assertEqual([week["slots"][index][1] for index in week["estimated"]], [78, 75, 73])
 
-    def testALongSlotGapIsFilledToo(self):
+    def testAMonthSlotGapIsFilledToo(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(0, percent=80)
         self.addReadingRow(3600, history.ORIGIN_GAP)
@@ -6482,7 +6485,7 @@ class SummaryTests(RecorderCase):
         month = self.recorder.levels(KEY, "month")["slots"]
         self.assertEqual([slot[4] for slot in month[:2]], [True, False])
 
-    def testALongSlotAfterAGapIsEstimatedUntilTheNextReading(self):
+    def testAMonthSlotAfterAGapIsEstimatedUntilTheNextReading(self):
         self.clock.now = START + 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
         self.addReadingRow(6 * 60 * 60, origin=history.ORIGIN_GAP)
@@ -6510,17 +6513,16 @@ class SummaryTests(RecorderCase):
     def testAReadingOrAChargeInTheQuerysOwnSecondIsInTheNewestSlot(self):
         now = 30 * 24 * 60 * 60
         self.addReadingRow(60, percent=90)
-        self.addReadingRow(now, percent=70)
+        # the charge comes first, so it counts the reading that started it, as the recorder saves one
         self.addSession(history.CHARGE, now, None, 70, None)
+        self.addReadingRow(now, percent=70)
+        self.assertEqual(self.sessions()[-1][6], 1)
         self.clock.now = START + now + 0.4
         newest = self.recorder.summary(KEY)["recent"][-1]
         self.assertEqual((newest[1], newest[4]), (70, True))
-        for name in ("day", "week"):
+        for name in ("day", "week", "month"):
             newest = self.recorder.levels(KEY, name)["slots"][-1]
             self.assertEqual((newest[1], newest[4]), (70, True), name)
-        # the month needs a reading after the charge's start, and this one is at it
-        newest = self.recorder.levels(KEY, "month")["slots"][-1]
-        self.assertEqual((newest[1], newest[4]), (70, False))
         for name in history.SPAN_RANGES:
             newest = self.recorder.levels(KEY, name)["slots"][-1]
             self.assertEqual((newest[1], newest[3]), (70, 1), name)
