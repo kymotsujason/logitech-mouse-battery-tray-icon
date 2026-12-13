@@ -4444,7 +4444,7 @@ class RebuildTests(RecorderCase):
         self.assertEqual([s[0] for s in sessions], [history.DISCHARGE])
 
     def testARestartBeforeTheFallKeepsTheChargeLiveAndInTheRebuild(self):
-        # a live load forgets a rise still waiting to turn out a rebound, and the restart drops the drop in progress, so the saved drops can't show the fall either
+        # a restart forgets a rise still waiting to turn out a rebound, which a load later in the same run takes back from the last commit, and the restart drops the drop in progress, so the saved drops can't show the fall either
         def script():
             self.event(0, 41)
             self.marker(600, history.ORIGIN_ASLEEP)
